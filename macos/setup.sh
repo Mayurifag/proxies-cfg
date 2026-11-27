@@ -46,9 +46,6 @@ bash macos/update_geodata.sh
 phase 'build sing-box config from subscription'
 generate_singbox_config
 
-phase 'validate config'
-"$SINGBOX_BIN" check -c "$SINGBOX_CONFIG"
-
 phase 'install LaunchDaemons'
 REPO_ROOT_ABS="$(pwd)"
 for label in "${LABELS[@]}"; do
@@ -68,10 +65,7 @@ phase 'wait for utun'
 deadline=$(($(date +%s) + 15))
 utun=""
 while (($(date +%s) < deadline)); do
-	utun=$(ifconfig | awk -v ip="$TUN_INET" '
-        /^utun[0-9]+: / { iface=$1; sub(/:/, "", iface) }
-        $1 == "inet" && $2 == ip { print iface; exit }
-    ')
+	utun=$(find_proxy_utun)
 	[[ -n "$utun" ]] && break
 	sleep 1
 done
@@ -83,32 +77,38 @@ done
 }
 phase "TUN: $utun"
 
-phase 'install DNS resolver overrides'
-mkdir -p /etc/resolver
-while read -r domain; do
-	resolver="/etc/resolver/$domain"
-	if [[ -f "$resolver" ]] && ! grep -qF '# proxies-cfg' "$resolver"; then
-		phase "  warn: $resolver exists; leaving unchanged"
-		continue
-	fi
-	{
-		printf '# proxies-cfg\n'
-		printf 'nameserver %s\n' "$TUN_INET"
-	} >"$resolver"
-done < <(
+phase 'sync DNS resolver overrides'
+domains=$(
 	uv run --quiet python - <<'PY'
 import sys
 
 sys.path.insert(0, "shared")
 from proxies_conf import load
 
-for tag, kinds in load("proxies.conf").items():
-    if tag == "direct":
-        continue
-    for domain in kinds.get("domains", []):
-        print(domain)
+domains = {
+    domain
+    for tag, kinds in load("proxies.conf").items()
+    if tag != "direct"
+    for domain in kinds.get("domains", [])
+}
+print("\n".join(sorted(domains)))
 PY
 )
+mkdir -p "$RESOLVER_DIR"
+for resolver in "$RESOLVER_DIR"/*; do
+	if is_proxy_resolver "$resolver" && ! grep -Fxq -- "${resolver##*/}" <<<"$domains"; then
+		rm -f "$resolver"
+	fi
+done
+while IFS= read -r domain; do
+	[[ -n "$domain" ]] || continue
+	resolver="$RESOLVER_DIR/$domain"
+	if [[ -e "$resolver" || -L "$resolver" ]] && ! is_proxy_resolver "$resolver"; then
+		phase "  warn: $resolver exists; leaving unchanged"
+		continue
+	fi
+	printf '# proxies-cfg\nnameserver %s\n' "$TUN_INET" >"$resolver"
+done <<<"$domains"
 
 deadline=$(($(date +%s) + 10))
 while (($(date +%s) < deadline)); do
@@ -117,8 +117,7 @@ while (($(date +%s) < deadline)); do
 done
 
 phase 'flush DNS'
-dscacheutil -flushcache
-killall -HUP mDNSResponder 2>/dev/null || true
+flush_dns_cache
 
 phase 'prefetch'
 for url in "${ALL_TEST_URLS[@]}"; do

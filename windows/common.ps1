@@ -6,6 +6,8 @@
     Dot-source this file; do NOT run it directly.
 #>
 
+param([switch]$SkipUnlock)
+
 $Script:RepoRoot   = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Script:RuntimeDir = Join-Path $PSScriptRoot 'runtime'
 $Script:SingboxDir = Join-Path $RuntimeDir 'bin'
@@ -20,14 +22,17 @@ $Script:TaskNameSingbox = 'proxies-cfg-singbox'
 $Script:TaskNameGeodata = 'proxies-cfg-geodata'
 $Script:TunAdapterName = 'singbox_tun'
 
+function Test-GitCryptLocked {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $magic = [byte[]](Get-Content -LiteralPath $Path -AsByteStream -TotalCount 10)
+    return $magic -and $magic.Length -eq 10 -and $magic[0] -eq 0 -and $magic[9] -eq 0 -and
+        [System.Text.Encoding]::ASCII.GetString($magic[1..8]) -ceq 'GITCRYPT'
+}
+
 function Assert-Unlocked {
     foreach ($f in @($SecretsFile, $ProxiesConf)) {
-        if (-not (Test-Path $f)) { continue }
-        $magic = [byte[]](Get-Content $f -AsByteStream -TotalCount 10 -ErrorAction SilentlyContinue)
-        if (-not ($magic -and $magic.Length -ge 10 -and $magic[0] -eq 0 -and
-                  ([System.Text.Encoding]::ASCII.GetString($magic[1..8]) -eq 'GITCRYPT'))) {
-            continue
-        }
+        if (-not (Test-GitCryptLocked $f)) { continue }
         if (-not (Get-Command git-crypt -ErrorAction SilentlyContinue)) {
             throw "$f is git-crypt-locked and git-crypt is not installed."
         }
@@ -125,17 +130,13 @@ function Test-GithubAuth {
     } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
 }
 
-function Get-GithubLatestVersion {
+function Get-GithubLatestTag {
     param([string]$Repo)
-    if (-not (Test-GithubAuth)) {
-        Write-Phase 'github' 'authenticated gh unavailable'
-        return $null
-    }
     $temporary = [System.IO.Path]::GetTempFileName()
     try {
         if (Invoke-GhToFile -Arguments @('api', '--hostname', 'github.com', "repos/$Repo/releases/latest", '--jq', '.tag_name') -Destination $temporary -TimeoutMilliseconds 5000) {
             $tag = (Get-Content -LiteralPath $temporary -Raw).Trim()
-            if ($tag -match '^v?[0-9][0-9A-Za-z._+-]*$') { return ($tag -replace '^v', '') }
+            if ($tag -cmatch '^v?[0-9][0-9A-Za-z._+-]*$') { return $tag }
         }
     } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
 
@@ -145,19 +146,8 @@ function Get-GithubLatestVersion {
 
 function Invoke-GithubReleaseDownload {
     param([string]$Repo, [string]$Tag, [string]$Asset, [string]$Destination)
-    if ((Test-GithubAuth) -and (Invoke-GhToFile -Arguments @('release', 'download', $Tag, '--repo', "github.com/$Repo", '--pattern', $Asset, '--output', '-') -Destination $Destination)) { return }
+    if (Invoke-GhToFile -Arguments @('release', 'download', $Tag, '--repo', "github.com/$Repo", '--pattern', $Asset, '--output', '-') -Destination $Destination) { return }
     throw "authenticated gh failed downloading $Asset"
-}
-
-function Invoke-GithubRawDownload {
-    param([string]$Url, [string]$Destination)
-    $uri = [uri]$Url
-    $parts = $uri.AbsolutePath.TrimStart('/') -split '/', 4
-    if ($uri.Host -eq 'raw.githubusercontent.com' -and $parts.Length -eq 4 -and (Test-GithubAuth)) {
-        $endpoint = "repos/$($parts[0])/$($parts[1])/contents/$($parts[3])?ref=$($parts[2])"
-        if (Invoke-GhToFile -Arguments @('api', '--hostname', 'github.com', '-H', 'Accept:application/vnd.github.raw+json', $endpoint) -Destination $Destination) { return }
-    }
-    throw 'authenticated gh raw download failed'
 }
 
 function Install-Singbox {
@@ -167,15 +157,16 @@ function Install-Singbox {
     $sentinel = Join-Path $SingboxDir '.version'
     $current  = if (Test-Path $sentinel) { (Get-Content $sentinel -Raw).Trim() } else { '' }
 
-    $resolved = Get-GithubLatestVersion -Repo $SingboxRepo
+    $tag = if (Test-GithubAuth) { Get-GithubLatestTag -Repo $SingboxRepo }
 
-    if (-not $resolved) {
-        if ((Test-Path $SingboxExe) -and $current) {
-            Write-Phase 'install_singbox' "github unreachable; using local $current"
+    if (-not $tag) {
+        if (Test-Path -LiteralPath $SingboxExe -PathType Leaf) {
+            Write-Phase 'install_singbox' 'GitHub release lookup failed; using the local binary'
             return
         }
         Write-Error 'github unreachable and no local binary'; exit 1
     }
+    $resolved = $tag -creplace '^v', ''
 
     if ((Test-Path $SingboxExe) -and $current -eq $resolved) {
         Write-Phase 'install_singbox' "up to date ($resolved)"
@@ -189,27 +180,33 @@ function Install-Singbox {
     }
 
     $asset = "sing-box-$resolved-windows-amd64.zip"
-    $zipPath = Join-Path $RuntimeDir $asset
-    $zipTmp = "$zipPath.tmp"
-    $extractTmp = Join-Path $RuntimeDir "sing-box-$resolved-windows-amd64.extract"
-
-    Remove-Item $zipTmp -Force -ErrorAction SilentlyContinue
-    Remove-Item $extractTmp -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Phase 'install_singbox' "downloading $asset"
-    Invoke-GithubReleaseDownload -Repo $SingboxRepo -Tag "v$resolved" -Asset $asset -Destination $zipTmp
-    Move-Item $zipTmp $zipPath -Force
-    Expand-Archive -Path $zipPath -DestinationPath $extractTmp -Force
-    $installSource = $extractTmp
-    $nested = Join-Path $extractTmp "sing-box-$resolved-windows-amd64"
-    if (Test-Path (Join-Path $nested 'sing-box.exe')) { $installSource = $nested }
-    if (-not (Test-Path (Join-Path $installSource 'sing-box.exe'))) { Write-Error 'sing-box.exe missing after extract'; exit 1 }
-
-    Get-ChildItem $SingboxDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-    Get-ChildItem $installSource -Force | Move-Item -Destination $SingboxDir -Force
-    Remove-Item $extractTmp -Recurse -Force
-    Get-ChildItem $RuntimeDir -Filter 'sing-box-*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
-    if (-not (Test-Path $SingboxExe)) { Write-Error 'sing-box.exe missing after extract'; exit 1 }
-    Set-Content -Path $sentinel -Value $resolved -NoNewline
+    $stage = Join-Path $RuntimeDir ".sing-box-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    try {
+        $zipPath = Join-Path $stage $asset
+        $installSource = Join-Path $stage 'extracted'
+        try {
+            Write-Phase 'install_singbox' "downloading $asset"
+            Invoke-GithubReleaseDownload -Repo $SingboxRepo -Tag $tag -Asset $asset -Destination $zipPath
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $installSource -ErrorAction Stop
+            $nested = Join-Path $installSource "sing-box-$resolved-windows-amd64"
+            if (Test-Path (Join-Path $nested 'sing-box.exe')) { $installSource = $nested }
+            $binary = Join-Path $installSource 'sing-box.exe'
+            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'sing-box.exe missing after extract' }
+        } catch {
+            if (-not (Test-Path -LiteralPath $SingboxExe -PathType Leaf)) { throw }
+            Write-Phase 'install_singbox' 'sing-box download or extraction failed; using the local binary'
+            return
+        }
+        try {
+            [System.IO.File]::Move($binary, $SingboxExe, $true)
+        } catch [System.IO.IOException] {
+            throw 'Could not replace sing-box.exe. If the proxy is running, use make restart to update it.'
+        }
+        Set-Content -LiteralPath $sentinel -Value $resolved -NoNewline
+    } finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
 }
 
 function Build-SingboxConfig {
@@ -229,7 +226,8 @@ function Build-SingboxConfig {
 
 function Restart-Proxy {
     Build-SingboxConfig
-    Stop-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskName $TaskNameSingbox
+    if ($task.State -eq 'Running') { Stop-ScheduledTask -InputObject $task }
     Start-ScheduledTask -TaskName $TaskNameSingbox
 }
 
@@ -241,24 +239,56 @@ function Format-Domain {
     return $Domain
 }
 
+function Select-RoutingProxy {
+    param([string]$Proxy)
+    $interactive = [string]::IsNullOrWhiteSpace($Proxy)
+    # The editor validates exact tag names in the same pass that applies the edit.
+    if (-not $interactive -and $Proxy -notmatch '^[0-9]+$') { return $Proxy }
+
+    $tags = @(Invoke-Python -Arguments @((Join-Path $RepoRoot 'shared\proxies_conf.py'), 'tags', $ProxiesConf))
+    if ($tags.Count -eq 0) { throw 'No proxy tags found' }
+    if ($interactive) {
+        Write-Host 'Available proxy tags:'
+        for ($i = 0; $i -lt $tags.Count; $i++) { Write-Host "  $($i+1)) $($tags[$i])" }
+    } elseif ($tags -ccontains $Proxy) {
+        return $Proxy
+    }
+    do {
+        if ($interactive) {
+            $Proxy = Read-Host "Select proxy by number (1-$($tags.Count))"
+            if ($null -eq $Proxy) { throw 'No proxy selected' }
+        }
+        $number = $Proxy.TrimStart('0')
+        for ($i = 0; $i -lt $tags.Count; $i++) {
+            if ($number -ceq [string]($i + 1)) { return $tags[$i] }
+        }
+        if ($interactive) { Write-Host 'Invalid selection.' }
+    } while ($interactive)
+    throw "Invalid proxy: $Proxy. Valid: $($tags -join ', ')"
+}
+
 function Invoke-GitPullIfClean {
     param([string]$Path = $RepoRoot)
     if ($env:NO_GIT) { return }
     Push-Location $Path
     try {
+        & git diff --quiet -- proxies.conf
+        if ($LASTEXITCODE -eq 0) { & git diff --cached --quiet -- proxies.conf }
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Cannot auto-commit proxies.conf with existing changes or an unreadable Git state.'
+        }
         $branch = & git rev-parse --abbrev-ref HEAD 2>$null
         if ($LASTEXITCODE -ne 0) { return }
-        $default = & git symbolic-ref refs/remotes/origin/HEAD 2>$null
+        $default = & git symbolic-ref --short refs/remotes/origin/HEAD 2>$null
         if ($LASTEXITCODE -ne 0) { return }
-        if ($default) { $default = $default -replace 'refs/remotes/origin/', '' }
-        if ($branch -and $default -and $branch -eq $default) {
+        if ($branch -and "origin/$branch" -ceq $default) {
             & git diff --quiet
             if ($LASTEXITCODE -eq 1) { return }
             if ($LASTEXITCODE -ne 0) { throw "git diff --quiet failed (exit $LASTEXITCODE)" }
             & git diff --cached --quiet
             if ($LASTEXITCODE -eq 1) { return }
             if ($LASTEXITCODE -ne 0) { throw "git diff --cached --quiet failed (exit $LASTEXITCODE)" }
-            $unpushed = & git log "origin/${branch}..HEAD" --oneline 2>$null
+            $unpushed = & git rev-list -1 "origin/${branch}..HEAD" 2>$null
             if ($LASTEXITCODE -ne 0) { return }
             if (-not $unpushed) {
                 Write-Host 'Pulling latest changes...'
@@ -292,11 +322,12 @@ function Invoke-GitCommitAndPush {
 function Test-Outbound {
     param([string]$Url)
     try {
-        $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 15
-        return $resp.Content.Trim()
+        $response = & curl.exe -4 -fsS --max-time 15 $Url
+        if ($LASTEXITCODE -eq 0) { return ($response -join "`n").Trim() }
+        return $null
     } catch {
         return $null
     }
 }
 
-Assert-Unlocked
+if (-not $SkipUnlock) { Assert-Unlocked }

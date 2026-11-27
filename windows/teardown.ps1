@@ -10,33 +10,37 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Assert-Admin
-Write-Phase 'teardown' 'Phase 1: stop sing-box processes'
-Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-
-Write-Phase 'teardown' 'Phase 2: delete Scheduled Tasks'
-$tasksToRemove = @($TaskNameSingbox, $TaskNameGeodata)
+Write-Phase 'teardown' 'Phase 1: stop and remove Scheduled Tasks'
+$tasksToRemove = @($TaskNameGeodata, $TaskNameSingbox)
 foreach ($name in $tasksToRemove) {
-    if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if ($task) {
+        if ($task.State -eq 'Running') { Stop-ScheduledTask -InputObject $task }
+        Unregister-ScheduledTask -InputObject $task -Confirm:$false
         Write-Phase 'teardown' "  removed task $name"
     }
 }
 
-Write-Phase 'teardown' 'Phase 3: wait for TUN adapter to disappear'
+Write-Phase 'teardown' 'Phase 2: wait for TUN adapter to disappear'
 for ($i = 0; $i -lt 5; $i++) {
     $a = Get-NetAdapter -Name $TunAdapterName -ErrorAction SilentlyContinue
     if (-not $a) { break }
     Start-Sleep -Seconds 1
 }
 
-Write-Phase 'teardown' 'Phase 4: verify clean'
+Write-Phase 'teardown' 'Phase 3: verify clean'
 $dirty = @()
-if (Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue) { $dirty += 'process(es) still running' }
 if (Get-NetAdapter -Name $TunAdapterName -ErrorAction SilentlyContinue) { $dirty += "$TunAdapterName adapter still present" }
 foreach ($name in $tasksToRemove) {
     if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
         $dirty += "Scheduled Task $name still registered"
     }
+}
+
+try {
+    Clear-DnsClientCache -ErrorAction Stop
+} catch {
+    $dirty += "could not flush the Windows DNS cache: $($_.Exception.Message)"
 }
 
 if ($dirty.Count -eq 0) {

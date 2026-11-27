@@ -27,6 +27,21 @@ class ProxiesConfTest(unittest.TestCase):
                 "[proxy_it.domains]\nexample.com\n\n[proxy_it.geosites]\nbooking\n"
             )
 
+    def test_remove_last_domain_preserves_the_routing_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proxies.conf"
+            path.write_text("[proxy_it.domains]\nexample.com\n", encoding="utf-8")
+
+            with redirect_stdout(StringIO()):
+                assert (
+                    proxies_conf.main(
+                        ["editor", "remove-domain", "example.com", str(path)]
+                    )
+                    == 0
+                )
+
+            assert proxies_conf.load(str(path)) == {"proxy_it": {"domains": []}}
+
 
 if __name__ == "__main__":
     unittest.main()

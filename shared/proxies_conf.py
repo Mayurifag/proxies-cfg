@@ -7,19 +7,18 @@ File format (INI-ish, hand-editable):
     value                       # one bare value per line, no leading whitespace
     ...
 
-`<tag>` names a sing-box outbound/endpoint. The reserved tag `direct` routes via
+`<tag>` names a sing-box outbound. The reserved tag `direct` routes via
 the built-in direct outbound. Any other tag must have a `<tag>.sub_url` or
 `<tag>.uri` entry in secrets.json.
 
 `domains` entries are matched as **domain suffixes** (apex + all subdomains).
 Empty lines and `#` comments (full-line or trailing inline) are ignored on
-read. The writer always sorts values alphabetically, deduplicates, drops empty
-sections, and inserts one blank line between sections. Comments are not
-preserved.
+read. The writer sorts and deduplicates values, and drops empty sections unless
+they define a tag with no values left. Comments are not preserved.
 
 CLI:
     python3 proxies_conf.py tags <path>
-        Print routing tags (sections with `.domains`), one per line.
+        Print routing tags, one per line.
 
     python3 proxies_conf.py add-domain <tag> <domain> <path>
         Add domain to [tag.domains]. Tag must already exist in the file.
@@ -36,28 +35,54 @@ CLI:
 from __future__ import annotations
 
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 KINDS = ("domains", "protocols", "geosites", "geoips", "ip_versions")
 _HEADER = re.compile(r"^\[([A-Za-z0-9_]+)\.(" + "|".join(KINDS) + r")\]$")
+_DOMAIN = re.compile(r"[\w.-]+")
+_CATEGORY = re.compile(r"[a-z0-9!@._-]+")
+
+
+def _valid_value(kind: str, value: str) -> bool:
+    if kind == "domains":
+        return bool(_DOMAIN.fullmatch(value)) and value.strip(".") != ""
+    if kind in {"geosites", "geoips"}:
+        return bool(_CATEGORY.fullmatch(value))
+    return True
+
+
+def normalize_geosite(value: str) -> str:
+    value = value.lower().removeprefix("geosite:")
+    if not _valid_value("geosites", value):
+        msg = "invalid geosites entry"
+        raise ValueError(msg)
+    return value
 
 
 def load(path: str) -> dict[str, dict[str, list[str]]]:
     out: dict[str, dict[str, list[str]]] = {}
     cur: list[str] | None = None
-    with Path(path).open() as f:
-        for raw in f:
+    kind = ""
+    with Path(path).open(encoding="utf-8") as f:
+        for number, raw in enumerate(f, start=1):
             line = raw.split("#", 1)[0].strip()
             if not line:
                 continue
             m = _HEADER.match(line)
             if m:
-                tag, kind = m.group(1), m.group(2)
+                tag, kind = m.groups()
                 cur = out.setdefault(tag, {}).setdefault(kind, [])
                 continue
-            if cur is None:
-                msg = f"{path}: value before any section header: {line!r}"
+            if cur is None or line.startswith("["):
+                msg = f"{path}:{number}: invalid or missing section header"
+                raise ValueError(msg)
+            if kind in {"geosites", "geoips"}:
+                line = line.lower()
+            if not _valid_value(kind, line):
+                msg = f"{path}:{number}: invalid {kind} entry"
                 raise ValueError(msg)
             cur.append(line)
     return out
@@ -66,17 +91,27 @@ def load(path: str) -> dict[str, dict[str, list[str]]]:
 def dump(data: dict[str, dict[str, list[str]]], path: str) -> None:
     parts: list[str] = []
     for tag, kinds in data.items():
+        if not any(kinds.values()):
+            parts.append(f"[{tag}.{next(iter(kinds))}]")
+            continue
         for kind in KINDS:
             values = kinds.get(kind)
             if not values:
                 continue
             parts.append(f"[{tag}.{kind}]\n" + "\n".join(sorted(set(values))))
-    with Path(path).open("w", newline="\n") as f:
-        f.write("\n\n".join(parts) + "\n")
-
-
-def proxy_tags(data: dict) -> list[str]:
-    return [t for t, kinds in data.items() if "domains" in kinds]
+    target = Path(path)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        dir=target.parent,
+        encoding="utf-8",
+        newline="\n",
+        delete_on_close=False,
+    ) as output:
+        staged = Path(output.name)
+        output.write("\n\n".join(parts) + "\n")
+        output.close()
+        staged.chmod(stat.S_IMODE(target.stat().st_mode))
+        staged.replace(target)
 
 
 def all_of_kind(data: dict, kind: str) -> list[str]:
@@ -86,7 +121,7 @@ def all_of_kind(data: dict, kind: str) -> list[str]:
     return sorted(out)
 
 
-def add_value(path: str, tag: str, kind: str, value: str) -> int:
+def _add_value(path: str, tag: str, kind: str, value: str) -> int:
     data = load(path)
     if tag not in data:
         print(f"error: tag {tag!r} not in {path}", file=sys.stderr)
@@ -102,14 +137,20 @@ def add_value(path: str, tag: str, kind: str, value: str) -> int:
 
 
 def add_domain(path: str, tag: str, domain: str) -> int:
-    return add_value(path, tag, "domains", domain)
+    if not _valid_value("domains", domain):
+        msg = "invalid domains entry"
+        raise ValueError(msg)
+    return _add_value(path, tag, "domains", domain)
 
 
 def add_geosite(path: str, tag: str, geosite: str) -> int:
-    return add_value(path, tag, "geosites", geosite.removeprefix("geosite:").lower())
+    return _add_value(path, tag, "geosites", normalize_geosite(geosite))
 
 
 def _remove_domain(path: str, domain: str) -> int:
+    if not _valid_value("domains", domain):
+        msg = "invalid domains entry"
+        raise ValueError(msg)
     data = load(path)
     found = False
     for kinds in data.values():
@@ -126,8 +167,8 @@ def _remove_domain(path: str, domain: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) >= 3 and argv[1] == "tags" and len(argv) == 3:
-        for t in proxy_tags(load(argv[2])):
+    if len(argv) == 3 and argv[1] == "tags":
+        for t in load(argv[2]):
             print(t)
         return 0
     if len(argv) == 5 and argv[1] == "add-domain":
@@ -141,4 +182,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        sys.exit(main(sys.argv))
+    except ValueError as exc:
+        sys.exit(str(exc))

@@ -7,12 +7,11 @@ Usage:
 
 Reads proxies.conf for routing source-of-truth, expands rule_set + route.rules,
 fetches each non-direct `<tag>.sub_url` or parses `<tag>.uri` from the secrets
-dict (read from stdin), and appends the resulting outbounds/endpoints.
+dict (read from stdin), and appends the resulting outbounds.
 Sub fetch failure is fatal. The reserved tag `direct` routes via the built-in
 direct outbound and needs no sub_url.
 
-Secrets come via stdin so multi-line JSON survives PowerShell 5.1 native
-arg passing (which mangles arg-borne quotes).
+Secrets come via stdin so they do not appear in process arguments.
 
 Static base config (log/dns/inbounds/sniff+hijack rules/final/etc.) is inlined
 below — single source of truth. `--interface-name` pins the TUN adapter name
@@ -22,15 +21,16 @@ below — single source of truth. `--interface-name` pins the TUN adapter name
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import sys
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sub_parse
 from proxies_conf import all_of_kind, load
 
@@ -63,7 +63,6 @@ def _base_config(
             "type": "fakeip",
             "tag": "fakeip",
             "inet4_range": "198.18.0.0/15",
-            "inet6_range": "fc00::/18",
         },
         {"type": "https", "tag": "doh-cf", "server": "1.1.1.1"},
         {"type": "https", "tag": "doh-google", "server": "8.8.8.8"},
@@ -101,12 +100,6 @@ def _base_config(
     }
 
 
-def _geo_tags(kinds: dict) -> list[str]:
-    return [f"geosite-{c}" for c in sorted(set(kinds.get("geosites", [])))] + [
-        f"geoip-{c}" for c in sorted(set(kinds.get("geoips", [])))
-    ]
-
-
 def _secret_domains(secrets: dict, key: str) -> list[str]:
     domains = secrets.get(key, [])
     if not isinstance(domains, list) or any(
@@ -123,17 +116,35 @@ def _missing_outbounds(proxies: dict, secrets: dict) -> list[str]:
         if t == "direct":
             continue
         entry = secrets.get(t)
-        if not isinstance(entry, dict) or not (
-            entry.get("sub_url") or entry.get("uri")
-        ):
-            missing.append(t)
+        if isinstance(entry, dict):
+            value = entry.get("uri") or entry.get("sub_url")
+            if isinstance(value, str) and value.strip():
+                continue
+        missing.append(t)
     return missing
 
 
 def _proxy(entry: dict, tag: str) -> dict:
-    if uri := entry.get("uri"):
-        return sub_parse.parse_uri(uri, tag)
-    return sub_parse.fetch_outbound(entry["sub_url"], tag)
+    try:
+        if uri := entry.get("uri"):
+            return sub_parse.parse_uri(uri, tag)
+        return sub_parse.fetch_outbound(entry["sub_url"], tag)
+    except (http.client.HTTPException, OSError, RuntimeError, ValueError) as exc:
+        msg = f"Could not fetch or parse the outbound for {tag} ({type(exc).__name__})"
+        raise SystemExit(msg) from None
+
+
+def _subscription_host(entry: dict, tag: str) -> str | None:
+    url = entry.get("sub_url")
+    if not url:
+        return None
+    try:
+        if isinstance(url, str) and (host := urllib.parse.urlsplit(url).hostname):
+            return host
+    except ValueError:
+        pass
+    msg = f"Invalid subscription URL for {tag}"
+    raise SystemExit(msg)
 
 
 def _resolve_ipv4(host: str) -> list[str]:
@@ -145,55 +156,48 @@ def _resolve_ipv4(host: str) -> list[str]:
         return [host]
     # System DNS can return this running proxy's fake IPs during regeneration.
     query = urllib.parse.urlencode({"name": host, "type": "A"})
-    with urllib.request.urlopen(
-        f"https://dns.google/resolve?{query}", timeout=15
-    ) as response:
-        answer = json.load(response)
-    addresses = sorted(
-        {
+    try:
+        with urllib.request.urlopen(
+            f"https://dns.google/resolve?{query}", timeout=15
+        ) as response:
+            answer = json.load(response)
+        addresses = [
             str(ipaddress.IPv4Address(record["data"]))
             for record in answer.get("Answer", [])
             if record["type"] == 1
-        }
-    )
+        ]
+    except (
+        AttributeError,
+        http.client.HTTPException,
+        KeyError,
+        OSError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        msg = f"Proxy endpoint DNS lookup failed ({type(exc).__name__})"
+        raise SystemExit(msg) from None
     if not addresses:
-        msg = f"No real IPv4 address found for proxy endpoint {host!r}"
+        msg = "No real IPv4 address found for a proxy endpoint"
         raise SystemExit(msg)
     return addresses
 
 
-def _server_hosts(proxy: dict[str, Any]) -> list[str]:
-    hosts = []
-    if server := proxy.get("server"):
-        hosts.append(str(server))
-    hosts.extend(
-        str(server)
-        for peer in proxy.get("peers", [])
-        if (server := peer.get("address"))
-    )
-    return hosts
-
-
-def _endpoint_ips(
-    secrets: dict, proxies: dict, parsed: list[dict[str, Any]]
-) -> list[str]:
+def _endpoint_ips(hosts: set[str], parsed: list[dict[str, Any]]) -> list[str]:
     # Pin proxy server + panel IPs to direct so raw-IP connections (SSH,
     # deploy scripts) bypass TUN even when the IP would otherwise match
     # a geoip rule the proxy belongs to.
-    hosts: set[str] = set()
-    for tag in proxies:
-        if tag == "direct":
-            continue
-        if sub_url := secrets[tag].get("sub_url"):
-            host = urllib.parse.urlparse(sub_url).hostname
-            if host:
-                hosts.add(host)
-    for proxy in parsed:
-        hosts.update(_server_hosts(proxy))
-    ips: set[str] = set()
-    for h in hosts:
-        ips.update(_resolve_ipv4(h))
-    return sorted(ips)
+    hosts.update(server for proxy in parsed if (server := proxy.get("server")))
+    hosts = {host.rstrip(".") for host in hosts}
+    if not hosts:
+        return []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return sorted(
+            {
+                ip
+                for addresses in pool.map(_resolve_ipv4, sorted(hosts))
+                for ip in addresses
+            }
+        )
 
 
 def _route_rules(proxies: dict, endpoint_ips: list[str] | None = None) -> list[dict]:
@@ -210,7 +214,7 @@ def _route_rules(proxies: dict, endpoint_ips: list[str] | None = None) -> list[d
     for tag in sorted(proxies, key=lambda t: (t != "direct", t)):
         kinds = proxies[tag]
 
-        domains = sorted(set(kinds.get("domains", [])))
+        domains = set(kinds.get("domains", []))
         ip_version = 4 if tag == "direct" and direct_ipv4_only else None
         domain_rules.extend((domain, tag, ip_version) for domain in domains)
         protocols = sorted(set(kinds.get("protocols", [])))
@@ -221,49 +225,31 @@ def _route_rules(proxies: dict, endpoint_ips: list[str] | None = None) -> list[d
                 msg = f"invalid ip_version for {tag}: {ip_version!r}"
                 raise SystemExit(msg)
             broad_proxy_rules.append({"ip_version": int(ip_version), "outbound": tag})
-        for kind, rules in (("geosites", geosite_rules), ("geoips", broad_proxy_rules)):
-            rs = _geo_tags({kind: kinds.get(kind, [])})
-            if rs:
-                rules.append({"rule_set": rs, "outbound": tag})
+        for prefix, rules in (("geosite", geosite_rules), ("geoip", broad_proxy_rules)):
+            if categories := kinds.get(f"{prefix}s"):
+                rules.append(
+                    {
+                        "rule_set": [f"{prefix}-{c}" for c in sorted(set(categories))],
+                        "outbound": tag,
+                    }
+                )
 
-    domain_rules = sorted(
-        domain_rules,
+    domain_rules.sort(
         key=lambda item: (
-            -len(item[0].split(".")),
+            -item[0].count("."),
             -len(item[0]),
             item[1] != "direct",
             item,
         ),
     )
-    domain_route_rules = [
-        {
-            "domain_suffix": [domain],
-            "action": "resolve",
-            "server": "doh-google",
-            "strategy": "prefer_ipv4",
-        }
-        for domain, tag, _ in domain_rules
-        if tag == "proxy_ipv6_it_novnc"
-    ]
+    domain_route_rules = []
     for domain, tag, ip_version in domain_rules:
         rule = {"domain_suffix": [domain], "outbound": tag}
         if ip_version:
             rule["ip_version"] = ip_version
         domain_route_rules.append(rule)
-    # Resolve real addresses before IP rules; discard AAAA whenever A exists.
-    resolve_rules = [
-        {"action": "resolve", "server": "doh-google", "strategy": "prefer_ipv4"},
-        {
-            "ip_cidr": ["0.0.0.0/0"],
-            "action": "resolve",
-            "server": "doh-google",
-            "strategy": "ipv4_only",
-        },
-    ]
-    if "proxy_ipv6_it_novnc" in proxies:
-        broad_proxy_rules.append(
-            {"ip_cidr": ["::/0"], "outbound": "proxy_ipv6_it_novnc"}
-        )
+    # Resolve real addresses before IP rules.
+    resolve = {"action": "resolve", "server": "doh-google", "strategy": "prefer_ipv4"}
     # Bypass provider endpoints before and after FakeIP resolution.
     endpoint_rules = (
         [{"ip_cidr": endpoint_ips, "outbound": "direct"}] if endpoint_ips else []
@@ -273,24 +259,10 @@ def _route_rules(proxies: dict, endpoint_ips: list[str] | None = None) -> list[d
         + domain_route_rules
         + protocol_rules
         + geosite_rules
-        + resolve_rules
+        + [resolve]
         + endpoint_rules
         + broad_proxy_rules
     )
-
-
-def _fakeip_dns_rules() -> list[dict]:
-    # Fake IPv4 keeps browsers from selecting real IPv6 before routing.
-    return [
-        # REFUSED makes musl fail the whole lookup even when A succeeds.
-        {
-            "query_type": ["AAAA"],
-            "action": "predefined",
-            "rcode": "NOERROR",
-            "answer": [],
-        },
-        {"query_type": ["A"], "action": "route", "server": "fakeip"},
-    ]
 
 
 def _domain_dns_rules(
@@ -301,7 +273,9 @@ def _domain_dns_rules(
         rules.append({"domain_suffix": real_dns_direct_domains, "server": "doh-google"})
     if homelab_domains:
         rules.append({"domain_suffix": homelab_domains, "server": "doh-google"})
-    return rules + _fakeip_dns_rules()
+    # Keep FakeIP for A queries. Public AAAA queries fall through to DoH.
+    rules.append({"query_type": ["A"], "action": "route", "server": "fakeip"})
+    return rules
 
 
 def build(  # noqa: PLR0913
@@ -327,17 +301,6 @@ def build(  # noqa: PLR0913
     homelab_domains = _secret_domains(secrets, "homelab_domains")
     real_dns_direct_domains = _secret_domains(secrets, "real_dns_direct_domains")
     cfg["dns"]["rules"] = _domain_dns_rules(homelab_domains, real_dns_direct_domains)
-    wireguard_domains = proxies.get("proxy_ipv6_it_novnc", {}).get("domains", [])
-    if wireguard_domains:
-        # Keep fake A records for IPv4-only clients, but allow WireGuard AAAA lookups.
-        cfg["dns"]["rules"].insert(
-            0,
-            {
-                "domain_suffix": sorted(set(wireguard_domains)),
-                "query_type": ["AAAA"],
-                "server": "doh-google",
-            },
-        )
     if local_dns_server:
         local_dns_rules = [{"domain_suffix": LOCAL_DOMAINS, "server": "local"}]
         if homelab_domains:
@@ -401,33 +364,33 @@ def build(  # noqa: PLR0913
         msg = f"secrets.json missing sub_url/uri for proxies.conf tag(s): {missing}"
         raise SystemExit(msg)
 
-    all_tags = [f"geosite-{c}" for c in all_of_kind(proxies, "geosites")] + [
-        f"geoip-{c}" for c in all_of_kind(proxies, "geoips")
-    ]
     cfg["route"]["rule_set"] = [
         {
             "type": "local",
-            "tag": t,
+            "tag": f"{prefix}-{category}",
             "format": "binary",
-            "path": f"{rule_set_dir}/{t}.srs",
+            "path": f"{rule_set_dir}/{prefix}-{category}.srs",
         }
-        for t in sorted(all_tags)
+        for prefix in ("geoip", "geosite")
+        for category in all_of_kind(proxies, f"{prefix}s")
     ]
 
-    parsed = [_proxy(secrets[tag], tag) for tag in sorted(proxies) if tag != "direct"]
-    endpoint_ips = _endpoint_ips(secrets, proxies, parsed)
+    entries = {tag: secrets[tag] for tag in sorted(proxies) if tag != "direct"}
+    hosts = {tag: _subscription_host(entry, tag) for tag, entry in entries.items()}
+    active_hosts = [
+        host.rstrip(".")
+        for tag, host in hosts.items()
+        if host and not entries[tag].get("uri")
+    ]
+    # Independent panels can overlap; do not send concurrent requests to one host.
+    if len(active_hosts) > 1 and len(set(active_hosts)) == len(active_hosts):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            parsed = list(pool.map(_proxy, entries.values(), entries))
+    else:
+        parsed = [_proxy(entry, tag) for tag, entry in entries.items()]
+    endpoint_ips = _endpoint_ips({host for host in hosts.values() if host}, parsed)
     cfg["route"]["rules"].extend(_route_rules(proxies, endpoint_ips))
-    endpoints = [proxy for proxy in parsed if proxy["type"] == "wireguard"]
-    outbounds = [proxy for proxy in parsed if proxy["type"] != "wireguard"]
-    if endpoints:
-        cfg["endpoints"] = endpoints
-        reject_inbound = {
-            "inbound": [endpoint["tag"] for endpoint in endpoints],
-            "action": "reject",
-        }
-        cfg["route"]["rules"].insert(0, reject_inbound)
-        cfg["dns"]["rules"].insert(0, reject_inbound.copy())
-    cfg["outbounds"].extend(outbounds)
+    cfg["outbounds"].extend(parsed)
 
     return cfg
 
@@ -440,7 +403,12 @@ def main() -> int:
     p.add_argument("--log-output", default=None)
     p.add_argument("--local-dns-server", default=None)
     args = p.parse_args()
-    secrets = json.load(sys.stdin)
+    try:
+        secrets = json.load(sys.stdin)
+    except ValueError:
+        sys.exit("secrets.json is not valid JSON")
+    if not isinstance(secrets, dict):
+        sys.exit("secrets.json must contain a JSON object")
     cfg = build(
         args.proxies_conf,
         secrets,

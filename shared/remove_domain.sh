@@ -7,7 +7,7 @@ set -euo pipefail
 
 git_pull_if_clean
 
-DOMAIN=${1:-}
+DOMAIN=${1:-${PROXIES_CFG_DOMAIN:-}}
 [[ -n "$DOMAIN" ]] || read -rp 'Enter domain to remove: ' DOMAIN
 DOMAIN=$(format_domain "$DOMAIN")
 

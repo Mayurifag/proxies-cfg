@@ -6,7 +6,7 @@
     Remove a domain from proxies.conf, restart proxy.
 #>
 [CmdletBinding()]
-param([string]$Domain = '')
+param([string]$Domain = $env:PROXIES_CFG_DOMAIN)
 . "$PSScriptRoot\common.ps1"
 
 Set-StrictMode -Version Latest

@@ -25,6 +25,65 @@ class LifecycleTest(unittest.TestCase):
         uv.write_text(f'#!/bin/sh\nshift 3\nexec {shlex.quote(sys.executable)} "$@"\n')
         uv.chmod(0o700)
 
+    def test_add_geosite_does_not_edit_routing_when_extraction_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = self.github_commands(root, "missing")
+            self.use_real_python(Path(env["PATH"]))
+            shared = root / "shared"
+            shared.mkdir()
+            for name in ("proxies_conf.py", "extract_rule_sets.py"):
+                shutil.copy2(REPO / "shared" / name, shared / name)
+            geodata = root / "geodata"
+            geodata.mkdir()
+            rules = root / "rules"
+            rules.mkdir()
+            routing = root / "proxies.conf"
+            original = "[direct.geosites]\nexisting\n"
+            routing.write_text(original)
+            script = (
+                'source "$1"; restart() { touch restarted; }; RESTART_HOOK=restart; '
+                'source "$2" "GEOSITE:Booking" direct'
+            )
+            env.update(
+                PATH=env["PATH"] + os.pathsep + os.defpath,
+                NO_GIT="1",
+                GEODATA_DIR=str(geodata),
+                RULE_SET_DIR=str(rules),
+            )
+            with ZipFile(geodata / "sing-box.zip", "w") as archive:
+                archive.writestr("rule-set-geosite/geosite-booking.srs", b"booking")
+
+            def add() -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [
+                        "/bin/bash",
+                        "-c",
+                        script,
+                        "check",
+                        str(REPO / "shared/common.sh"),
+                        str(REPO / "shared/add_geosite.sh"),
+                    ],
+                    cwd=root,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            failed = add()
+            assert failed.returncode != 0
+            assert "geosite-existing.srs not found" in failed.stderr
+            assert routing.read_text() == original
+            assert not list(rules.iterdir())
+            assert not (root / "restarted").exists()
+            with ZipFile(geodata / "sing-box.zip", "a") as archive:
+                archive.writestr("rule-set-geosite/geosite-existing.srs", b"existing")
+            valid = add()
+            assert valid.returncode == 0, valid.stderr
+            assert routing.read_text() == "[direct.geosites]\nbooking\nexisting\n"
+            assert (root / "restarted").exists()
+
     def test_rule_set_extraction_preserves_working_files_on_missing_category(
         self,
     ) -> None:
@@ -42,7 +101,7 @@ class LifecycleTest(unittest.TestCase):
             legacy = rules / "geosite-example.json"
             legacy.write_bytes(b"legacy")
 
-            def run_extraction() -> subprocess.CompletedProcess:
+            def run_extraction(*flags: str) -> subprocess.CompletedProcess:
                 return subprocess.run(
                     [
                         sys.executable,
@@ -50,6 +109,7 @@ class LifecycleTest(unittest.TestCase):
                         str(archive),
                         str(rules),
                         str(config),
+                        *flags,
                     ],
                     check=False,
                     capture_output=True,
@@ -62,12 +122,25 @@ class LifecycleTest(unittest.TestCase):
             assert stale.read_bytes() == b"stale"
 
             with ZipFile(archive, "a") as data:
+                data.writestr("unused", b"test-unused-member")
                 data.writestr("rule-set-geoip/geoip-xx.srs", b"ip")
-            assert run_extraction().returncode == 0
+            valid_archive = archive.read_bytes()
+            archive.write_bytes(
+                valid_archive.replace(b"test-unused-member", b"bad--unused-member")
+            )
+            assert run_extraction("--check-archive").returncode != 0
+            assert old.read_bytes() == b"old"
+            assert stale.read_bytes() == b"stale"
+
+            archive.write_bytes(valid_archive)
+            assert run_extraction("--check-archive").returncode == 0
             assert old.read_bytes() == b"new"
             assert (rules / "geoip-xx.srs").read_bytes() == b"ip"
-            assert not stale.exists()
+            assert stale.read_bytes() == b"stale"
             assert legacy.read_bytes() == b"legacy"
+            inode = old.stat().st_ino
+            assert run_extraction().returncode == 0
+            assert old.stat().st_ino == inode
 
     def github_commands(self, root: Path, mode: str) -> dict[str, str]:
         directory = root / "bin"
@@ -78,7 +151,7 @@ class LifecycleTest(unittest.TestCase):
             gh = directory / "gh"
             gh.write_text(
                 """#!/bin/sh
-printf 'gh\\n' >> "$CALL_LOG"
+printf '%s\\n' "$1" >> "$CALL_LOG"
 [ "$GH_TELEMETRY" = 0 ] && [ "$GH_PROMPT_DISABLED" = 1 ] || exit 90
 [ "$GH_NO_UPDATE_NOTIFIER" = 1 ] || exit 90
 if [ "$1" = auth ]; then
@@ -87,28 +160,20 @@ if [ "$1" = auth ]; then
     [ "$GH_MODE" != unauth ]
     exit $?
 fi
-case "$GH_MODE" in
-    fail) printf partial; exit 1 ;;
-    empty) exit 0 ;;
-    stall) printf '%s' "$$" > "$CALL_LOG.pid"; exec "$SLEEP_BIN" 30 ;;
+case "$1:$GH_MODE" in
+    api:fail|release:asset-fail) printf partial; exit 1 ;;
+    api:empty|release:asset-empty) exit 0 ;;
+    api:stall) printf '%s' "$$" > "$CALL_LOG.pid"; exec "$SLEEP_BIN" 30 ;;
 esac
-if [ "$1" = release ]; then
-    output=
-    while [ "$#" -gt 0 ]; do
-        if [ "$1" = --output ]; then shift; output=$1; fi
-        shift
-    done
-    if [ "$output" = - ]; then
-        printf '\\000\\377gh'
-    else
-        printf '\\000\\377gh' > "$output"
-    fi
-else
-    case " $* " in
-        *" -H "*) printf '\\000\\377gh' ;;
-        *) printf 'v1.2.3\\n' ;;
-    esac
-fi
+case "$1" in
+    release)
+        case " $* " in
+            *" download v1.2.3 "*" --output - "*) printf '\\000\\377gh' ;;
+            *) exit 90 ;;
+        esac ;;
+    api) printf 'v1.2.3\\n' ;;
+    *) exit 90 ;;
+esac
 """,
             )
             gh.chmod(0o700)
@@ -184,75 +249,62 @@ fi
             assert failed.returncode != 0
 
     def test_github_downloads_require_authenticated_gh(self) -> None:
-        for operation in ("latest", "raw", "release"):
-            for mode in ("success", "unauth", "fail", "missing", "empty", "stall"):
-                if mode == "stall" and operation != "latest":
-                    continue
-                with (
-                    self.subTest(operation=operation, mode=mode),
-                    tempfile.TemporaryDirectory() as temporary,
-                ):
-                    root = Path(temporary)
-                    env = self.github_commands(root, mode)
-                    destination = root / "download"
-                    arguments = {
-                        "latest": ["github_latest_version", "owner/repo"],
-                        "raw": [
-                            "github_raw_download",
-                            "https://raw.githubusercontent.com/owner/repo/release/file.dat",
-                            str(destination),
-                        ],
-                        "release": [
-                            "github_release_download",
-                            "owner/repo",
-                            "v1.2.3",
-                            "asset.tar.gz",
-                            str(destination),
-                        ],
-                    }[operation]
-                    result = subprocess.run(
-                        [
-                            "/bin/bash",
-                            "-c",
-                            'source "$1"; shift; "$@"',
-                            "check",
-                            str(REPO / "shared/github.sh"),
-                            *arguments,
-                        ],
-                        env=env,
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
-                    )
-                    assert (result.returncode == 0) == (mode == "success"), (
-                        result.stderr
-                    )
-                    if mode == "success" and operation == "latest":
-                        assert result.stdout.strip() == "1.2.3"
-                    elif mode == "success":
-                        assert destination.read_bytes() == b"\x00\xffgh"
-                    calls = (root / "calls").read_text().splitlines()
-                    assert calls == (
-                        []
-                        if mode == "missing"
-                        else ["gh"]
-                        if mode == "unauth"
-                        else ["gh", "gh"]
-                    )
-                    if mode == "stall":
-                        pid = (root / "calls.pid").read_text()
-                        assert (
-                            subprocess.run(
-                                ["/bin/kill", "-0", pid],
-                                check=False,
-                                capture_output=True,
-                            ).returncode
-                            != 0
-                        )
+        script = (
+            'source "$1"; github_connect && tag=$(github_latest_tag owner/repo) && '
+            'github_release_download owner/repo "$tag" asset.tar.gz "$2"'
+        )
+        for mode, calls in self.github_cases():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = self.github_commands(root, mode)
+                destination = root / "download"
+                result = subprocess.run(
+                    [
+                        "/bin/bash",
+                        "-c",
+                        script,
+                        "check",
+                        str(REPO / "shared/github.sh"),
+                        str(destination),
+                    ],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert (result.returncode == 0) == (mode == "success"), result.stderr
+                self.check_github_calls(root, mode, calls, destination)
+
+    def github_cases(self) -> list[tuple[str, list[str]]]:
+        return [
+            ("success", ["auth", "api", "release"]),
+            ("asset-fail", ["auth", "api", "release"]),
+            ("asset-empty", ["auth", "api", "release"]),
+            ("fail", ["auth", "api"]),
+            ("empty", ["auth", "api"]),
+            ("stall", ["auth", "api"]),
+            ("unauth", ["auth"]),
+            ("missing", []),
+        ]
+
+    def check_github_calls(
+        self, root: Path, mode: str, expected: list[str], destination: Path
+    ) -> None:
+        assert (root / "calls").read_text().splitlines() == expected
+        if mode == "success":
+            assert destination.read_bytes() == b"\x00\xffgh"
+        if mode == "stall":
+            pid = (root / "calls.pid").read_text()
+            assert (
+                subprocess.run(
+                    ["/bin/kill", "-0", pid], check=False, capture_output=True
+                ).returncode
+                != 0
+            )
 
     def test_failed_geodata_download_keeps_cached_archive(self) -> None:
-        for mode in ("empty", "fail", "missing", "unauth"):
+        for mode in ("success", "asset-fail", "fail", "missing", "unauth"):
             with (
                 self.subTest(mode=mode),
                 tempfile.TemporaryDirectory() as temporary,
@@ -290,36 +342,38 @@ fi
                 assert (root / "rules/geosite-example.srs").read_bytes() == b"rule"
                 assert "curl" not in (root / "calls").read_text().splitlines()
 
-    def test_offline_release_lookup_keeps_installed_binary(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            env = self.github_commands(root, "fail")
-            directory = Path(env["PATH"])
-            runtime = root / "runtime"
-            binary = runtime / "bin/sing-box"
-            binary.parent.mkdir(parents=True)
-            binary.write_text("#!/bin/sh\nexit 0\n")
-            binary.chmod(0o700)
-            sentinel = binary.parent / ".version"
-            sentinel.write_text("1.0.0")
-            env.update(
-                PATH=str(directory) + os.pathsep + os.defpath,
-                RUNTIME_DIR=str(runtime),
-                SINGBOX_BIN=str(binary),
-                SINGBOX_ARCH="linux-amd64",
-            )
-            result = subprocess.run(
-                ["/bin/bash", "shared/install_singbox.sh"],
-                cwd=REPO,
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            assert result.returncode == 0, result.stderr
-            assert binary.read_text() == "#!/bin/sh\nexit 0\n"
-            assert sentinel.read_text() == "1.0.0"
-            assert "curl" not in (root / "calls").read_text().splitlines()
+    def test_failed_singbox_update_keeps_installed_binary(self) -> None:
+        for mode in ("fail", "success"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = self.github_commands(root, mode)
+                directory = Path(env["PATH"])
+                runtime = root / "runtime"
+                binary = runtime / "bin/sing-box"
+                binary.parent.mkdir(parents=True)
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                binary.chmod(0o700)
+                sentinel = binary.parent / ".version"
+                sentinel.write_text("1.0.0")
+                env.update(
+                    PATH=str(directory) + os.pathsep + os.defpath,
+                    RUNTIME_DIR=str(runtime),
+                    SINGBOX_BIN=str(binary),
+                    SINGBOX_ARCH="linux-amd64",
+                )
+                result = subprocess.run(
+                    ["/bin/bash", "shared/install_singbox.sh"],
+                    cwd=REPO,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                assert result.returncode == 0, result.stderr
+                assert binary.read_text() == "#!/bin/sh\nexit 0\n"
+                assert sentinel.read_text() == "1.0.0"
+                assert list(runtime.iterdir()) == [binary.parent]
+                assert "curl" not in (root / "calls").read_text().splitlines()
 
     def test_powershell_github_downloads_preserve_binary_output(self) -> None:
         pwsh = shutil.which("pwsh")
@@ -332,76 +386,44 @@ $env:GH_TELEMETRY = 'previous'
 $env:GH_PROMPT_DISABLED = 'previous'
 $env:GH_NO_UPDATE_NOTIFIER = 'previous'
 $destination = Join-Path $env:PROXY_TEST_ROOT 'output data.bin'
-switch ($env:TEST_OPERATION) {
-    latest { $version = Get-GithubLatestVersion -Repo 'owner/repo' }
-    raw {
-        $url = 'https://raw.githubusercontent.com/owner/repo/release/file.dat'
-        Invoke-GithubRawDownload -Url $url -Destination $destination
-    }
-    release {
-        Invoke-GithubReleaseDownload -Repo 'owner/repo' -Tag 'v1.2.3' `
+try {
+    if (-not (Test-GithubAuth)) { throw 'auth failed' }
+    $tag = Get-GithubLatestTag -Repo 'owner/repo'
+    if (-not $tag) { throw 'lookup failed' }
+    Invoke-GithubReleaseDownload -Repo 'owner/repo' -Tag $tag `
             -Asset 'asset.zip' -Destination $destination
+} finally {
+    if ($env:GH_TELEMETRY -ne 'previous' -or $env:GH_PROMPT_DISABLED -ne 'previous' -or
+        $env:GH_NO_UPDATE_NOTIFIER -ne 'previous') {
+        throw 'GitHub CLI environment not restored'
     }
 }
-if ($env:GH_TELEMETRY -ne 'previous' -or $env:GH_PROMPT_DISABLED -ne 'previous' -or
-    $env:GH_NO_UPDATE_NOTIFIER -ne 'previous') {
-    throw 'GitHub CLI environment not restored'
-}
-if ($env:TEST_OPERATION -eq 'latest') { Write-Output "VERSION=$version" }
 """
-        for operation in ("latest", "raw", "release"):
-            for mode in ("success", "unauth", "fail", "missing", "empty", "stall"):
-                if mode == "stall" and operation != "latest":
-                    continue
-                with (
-                    self.subTest(operation=operation, mode=mode),
-                    tempfile.TemporaryDirectory() as temporary,
-                ):
-                    root = Path(temporary)
-                    env = self.github_commands(root, mode)
-                    windows = root / "windows"
-                    windows.mkdir()
-                    shutil.copy2(REPO / "windows/common.ps1", windows / "common.ps1")
-                    env.update(PROXY_TEST_ROOT=str(root), TEST_OPERATION=operation)
-                    result = subprocess.run(
-                        [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
-                        env=env,
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=20,
-                    )
-                    assert (result.returncode == 0) == (
-                        mode == "success" or operation == "latest"
-                    ), result.stderr
-                    if mode == "success" and operation == "latest":
-                        assert "VERSION=1.2.3" in result.stdout
-                    elif mode == "success":
-                        assert (root / "output data.bin").read_bytes() == b"\x00\xffgh"
-                    calls = (root / "calls").read_text().splitlines()
-                    assert calls == (
-                        []
-                        if mode == "missing"
-                        else ["gh"]
-                        if mode == "unauth"
-                        else ["gh", "gh"]
-                    )
-                    if mode == "stall":
-                        pid = (root / "calls.pid").read_text()
-                        assert (
-                            subprocess.run(
-                                ["/bin/kill", "-0", pid],
-                                check=False,
-                                capture_output=True,
-                            ).returncode
-                            != 0
-                        )
+        for mode, calls in self.github_cases():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = self.github_commands(root, mode)
+                windows = root / "windows"
+                windows.mkdir()
+                shutil.copy2(REPO / "windows/common.ps1", windows / "common.ps1")
+                env.update(PROXY_TEST_ROOT=str(root))
+                result = subprocess.run(
+                    [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                assert (result.returncode == 0) == (mode == "success"), result.stderr
+                assert "GitHub CLI environment not restored" not in result.stderr
+                self.check_github_calls(root, mode, calls, root / "output data.bin")
 
     def test_powershell_failed_geodata_keeps_cached_archive(self) -> None:
         pwsh = shutil.which("pwsh")
         if not pwsh:
             self.skipTest("PowerShell is not installed")
-        for mode in ("empty", "fail", "missing", "unauth"):
+        for mode in ("success", "asset-fail", "fail", "missing", "unauth"):
             with (
                 self.subTest(mode=mode),
                 tempfile.TemporaryDirectory() as temporary,

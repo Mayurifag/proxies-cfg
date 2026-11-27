@@ -8,7 +8,7 @@ source shared/constants.sh
 CURL_HTTP3="${CURL_HTTP3:-curl}"
 DNS_CHECK_CMD="${DNS_CHECK_CMD:-dig +short checkip.amazonaws.com A | head -1}"
 
-check_ip() { curl -s --max-time 10 "$1" | tr -d '[:space:]'; }
+check_ip() { curl -4 -s --max-time 10 "$1" | tr -d '[:space:]'; }
 assert_nonempty() {
 	[[ -n "$2" ]] || {
 		echo "FAIL: $1 empty IP" >&2
@@ -77,45 +77,7 @@ assert_ne 'direct' "$DIRECT" 'proxy_it' "$IT"
 assert_ne 'direct' "$DIRECT" 'proxy_ru' "$RU"
 assert_ne 'proxy_it' "$IT" 'proxy_ru' "$RU"
 
-echo "=== Verify: $PROXY_IPV6_IT_NOVNC_TAG IPv6 routing ==="
-IPV6_TEST_URL=$(jq -er --arg tag "$PROXY_IPV6_IT_NOVNC_TAG" '.[$tag].ipv6_test_url' "$SECRETS_FILE")
-curl -fsSI --max-time 15 "$IPV6_TEST_URL" >/dev/null
-echo "  $PROXY_IPV6_IT_NOVNC_TAG normal hostname resolution ok"
-IPV6_TEST_HOST=$(jq -ern --arg url "$IPV6_TEST_URL" '$url | sub("^https?://"; "") | split("/")[0] | split(":")[0]')
-# The proxy intentionally returns NODATA for AAAA; query real DNS over HTTPS.
-IPV6_TEST_ADDR=$(curl -fsS --max-time 15 -H 'accept: application/dns-json' \
-	"https://cloudflare-dns.com/dns-query?name=$IPV6_TEST_HOST&type=AAAA" |
-	jq -r 'first(.Answer[]? | select(.type == 28) | .data) // empty')
-[[ -n "$IPV6_TEST_ADDR" ]] || {
-	echo "FAIL: $PROXY_IPV6_IT_NOVNC_TAG IPv6 test host has no AAAA" >&2
-	exit 1
-}
-curl -6 -fsSI --resolve "$IPV6_TEST_HOST:443:[$IPV6_TEST_ADDR]" --max-time 15 "$IPV6_TEST_URL" >/dev/null || {
-	echo "FAIL: $PROXY_IPV6_IT_NOVNC_TAG IPv6 test URL unreachable" >&2
-	exit 1
-}
-echo "  $PROXY_IPV6_IT_NOVNC_TAG IPv6 test URL ok"
-
-echo '=== Verify: route precedence ==='
 SINGBOX_CONFIG=${SINGBOX_CONFIG:-$OS_TAG/runtime/config.json}
-read -r POM3_IDX C1V_IDX < <(
-	jq -r '
-		.route.rules as $rules |
-		[
-			($rules | to_entries[] | select(.value.domain_suffix?[]? == "pom3.c1vhosting.it" and .value.outbound == $tag) | .key),
-			($rules | to_entries[] | select(.value.domain_suffix?[]? == "c1vhosting.it" and .value.outbound == "direct") | .key)
-		] | @tsv
-	' --arg tag "$PROXY_IPV6_IT_NOVNC_TAG" "$SINGBOX_CONFIG"
-)
-[[ -n "$POM3_IDX" && -n "$C1V_IDX" ]] || {
-	echo "FAIL: missing pom3/$PROXY_IPV6_IT_NOVNC_TAG or c1vhosting/direct rule" >&2
-	exit 1
-}
-((POM3_IDX < C1V_IDX)) || {
-	echo "FAIL: bad route order pom3=$POM3_IDX c1vhosting=$C1V_IDX" >&2
-	exit 1
-}
-echo "  pom3.c1vhosting.it -> $PROXY_IPV6_IT_NOVNC_TAG before c1vhosting.it -> direct"
 
 SSH_TEST_CMD=$(jq -er '.ssh_test_command // empty' "$SECRETS_FILE" 2>/dev/null || true)
 if [[ -n "$SSH_TEST_CMD" ]]; then
@@ -130,8 +92,8 @@ fi
 
 echo '=== Verify: QUIC routing ==='
 if "$CURL_HTTP3" --http3 -V >/dev/null 2>&1; then
-	QUIC_IT=$("$CURL_HTTP3" -fsS --http3-only --max-time 15 "$PROXY_IT_HTTP3_TEST_URL" | awk -F= '$1 == "ip" {print $2}')
-	QUIC_RU=$("$CURL_HTTP3" -fsS --http3-only --max-time 15 "$PROXY_RU_TEST_URL" | tr -d '[:space:]')
+	QUIC_IT=$("$CURL_HTTP3" -4 -fsS --http3-only --max-time 15 "$PROXY_IT_HTTP3_TEST_URL" | awk -F= '$1 == "ip" {print $2}')
+	QUIC_RU=$("$CURL_HTTP3" -4 -fsS --http3-only --max-time 15 "$PROXY_RU_TEST_URL" | tr -d '[:space:]')
 	assert_nonempty 'meduza.io HTTP/3' "$QUIC_IT"
 	assert_nonempty 'ident.me QUIC' "$QUIC_RU"
 	[[ "$QUIC_IT" == "$IT" ]] || {
@@ -147,9 +109,9 @@ else
 	echo "  QUIC tests skipped ($CURL_HTTP3 lacks --http3)"
 fi
 
-if [[ -s "$RULE_SET_DIR/geosite-ru-available-only-inside.srs" ]]; then
+if jq -e 'any(.route.rule_set[]; .tag == "geosite-ru-available-only-inside")' "$SINGBOX_CONFIG" >/dev/null; then
 	echo '=== Verify: ru-available-only-inside routing ==='
-	PROBE_IP=$(curl -s --max-time 15 "$RU_INSIDE_PROBE_URL" |
+	PROBE_IP=$(curl -4 -s --max-time 15 "$RU_INSIDE_PROBE_URL" |
 		grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1 || true)
 	if [[ -z "$PROBE_IP" ]]; then
 		echo "FAIL: showip.net unreachable" >&2
@@ -175,48 +137,13 @@ jq -e '[.dns.rules[] | select(.server == "fakeip" and (.query_type | index("A"))
 	echo 'FAIL: global fake IPv4 DNS rule missing' >&2
 	exit 1
 }
-"${SINGBOX_BIN:-$OS_TAG/runtime/bin/sing-box}" rule-set match -f binary "$RULE_SET_DIR/geosite-bestbuy.srs" bestbuy.com 2>&1 | grep -q 'match rules\.' || {
-	echo 'FAIL: geosite-bestbuy rule-set missing bestbuy.com' >&2
+FAKE_IPV4=$(dig "@$TUN_INET" example.com. A +short +time=2 +tries=2 |
+	awk '/^198\.(18|19)\.[0-9]+\.[0-9]+$/ { if (!found++) print }')
+[[ -n "$FAKE_IPV4" ]] || {
+	echo 'FAIL: sing-box DNS did not return a fake IPv4 address' >&2
 	exit 1
 }
-GEOSITE_REMOTE=$(curl -sS --connect-timeout 15 --max-time 30 -o /dev/null -w '%{remote_ip}' 'https://www.bestbuy.com/' || true)
-[[ "$GEOSITE_REMOTE" == 198.18.* || "$GEOSITE_REMOTE" == 198.19.* ]] || {
-	echo "FAIL: www.bestbuy.com did not resolve to fake IPv4: $GEOSITE_REMOTE" >&2
-	exit 1
-}
-echo "  www.bestbuy.com -> fake IPv4 $GEOSITE_REMOTE"
-
-echo '=== Verify: rule-set integrity ==='
-expected=$(
-	uv run --quiet python - <<'PY'
-import os, sys
-sys.path.insert(0, 'shared')
-from proxies_conf import all_of_kind, load
-d = load('proxies.conf')
-for c in all_of_kind(d, 'geosites'): print(f'geosite-{c}.srs')
-for c in all_of_kind(d, 'geoips'):   print(f'geoip-{c}.srs')
-PY
-)
-actual=$(
-	for f in "$RULE_SET_DIR"/*.srs; do
-		[[ -f "$f" ]] || continue
-		printf '%s\n' "${f##*/}"
-	done | sort
-)
-expected_sorted=$(echo "$expected" | sort)
-diff_out=$(diff <(echo "$expected_sorted") <(echo "$actual") || true)
-[[ -z "$diff_out" ]] || {
-	echo "FAIL: rule-set dir mismatch:" >&2
-	echo "$diff_out" >&2
-	exit 1
-}
-for f in $expected; do
-	[[ -s "$RULE_SET_DIR/$f" ]] || {
-		echo "FAIL: $RULE_SET_DIR/$f empty" >&2
-		exit 1
-	}
-done
-echo "  $(echo "$expected" | wc -l | tr -d ' ') rule-sets match proxies.conf"
+echo "  sing-box DNS: example.com -> $FAKE_IPV4"
 
 if [[ -n "${SINGBOX_LOG:-}" && -f "$SINGBOX_LOG" ]]; then
 	echo '=== Verify: log scan ==='

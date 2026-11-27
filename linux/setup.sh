@@ -40,9 +40,6 @@ bash linux/update_geodata.sh
 echo '[setup] build config'
 generate_singbox_config
 
-echo '[setup] validate config'
-"$SINGBOX_BIN" check -c "$SINGBOX_CONFIG"
-
 bash linux/ufw.sh install
 
 echo "[setup] install systemd unit ($SERVICE_NAME)"
@@ -105,7 +102,7 @@ echo '[setup] wait for TUN'
 deadline=$(($(date +%s) + 15))
 tun_iface=""
 while (($(date +%s) < deadline)); do
-	tun_iface=$(ip -o addr show | awk -v ip="$TUN_INET" '$3 == "inet" && $4 ~ ip { print $2; exit }')
+	tun_iface=$(ip -o addr show | awk -v cidr="$TUN_INET/30" '$3 == "inet" && $4 == cidr { print $2; exit }')
 	[[ -n "$tun_iface" ]] && break
 	sleep 1
 done

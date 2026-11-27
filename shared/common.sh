@@ -37,6 +37,45 @@ format_domain() {
 	echo "${d%%/*}"
 }
 
+select_proxy() {
+	local input="$1" output tag i number interactive=
+	# The editor validates exact tag names in the same pass that applies the edit.
+	if [[ -n "$input" && ! "$input" =~ ^[0-9]+$ ]]; then
+		printf '%s\n' "$input"
+		return 0
+	fi
+	local -a tags=()
+	output=$(uv run --quiet python shared/proxies_conf.py tags "$PROXIES_CONF") || return "$?"
+	if [[ -z "$output" ]]; then
+		echo "Error: no proxy tags in $PROXIES_CONF." >&2
+		return 1
+	fi
+	while IFS= read -r tag; do tags+=("$tag"); done <<<"$output"
+
+	if [[ -z "$input" ]]; then
+		interactive=1
+		echo 'Available proxy tags:' >&2
+		for i in "${!tags[@]}"; do printf '%s) %s\n' "$((i + 1))" "${tags[i]}" >&2; done
+	fi
+	while true; do
+		if [[ -n "$interactive" ]]; then
+			read -rp "Select proxy by number (1-${#tags[@]}): " input || return 1
+		fi
+		for i in "${!tags[@]}"; do
+			number=$((i + 1))
+			if [[ "$input" =~ ^0*$number$ || (-z "$interactive" && "$input" == "${tags[i]}") ]]; then
+				printf '%s\n' "${tags[i]}"
+				return 0
+			fi
+		done
+		if [[ -z "$interactive" ]]; then
+			echo "Error: invalid proxy: $input" >&2
+			return 1
+		fi
+		echo 'Invalid selection.' >&2
+	done
+}
+
 read_secret() {
 	local key="$1"
 	[[ -f "$SECRETS_FILE" ]] || {
@@ -54,9 +93,8 @@ assert_root() {
 	if [[ $EUID -ne 0 ]]; then
 		: "${OS_TAG:?}" "${SUDO_KEY:?}"
 		echo "[$OS_TAG] re-exec under sudo (using $SUDO_KEY from $SECRETS_FILE)" >&2
-		local pw script
-		pw=$(read_secret "$SUDO_KEY")
-		script="$(pwd)/$0"
+		local pw script="$PWD/$OS_TAG/${0##*/}"
+		pw=$(read_secret "$SUDO_KEY") || exit "$?"
 		printf '%s\n' "$pw" | sudo -S -k -p '' env "PATH=$PATH" bash "$script" "$@"
 		exit $?
 	fi
@@ -66,12 +104,13 @@ elevate_and_run() {
 	: "${SUDO_KEY:?}" "${OS_COMMON:?}"
 	local pw fn
 	fn="$1"
+	shift
 	[[ "$fn" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || {
 		echo "Error: invalid function name: $fn" >&2
 		exit 1
 	}
-	pw=$(read_secret "$SUDO_KEY")
-	printf '%s\n' "$pw" | sudo -S -k -p '' env "PATH=$PATH" "REPO_ROOT=$(pwd)" "OS_COMMON=$OS_COMMON" "FUNC=$fn" bash -c 'cd "$REPO_ROOT" && source "$OS_COMMON" && "$FUNC"'
+	pw=$(read_secret "$SUDO_KEY") || return "$?"
+	printf '%s\n' "$pw" | sudo -S -k -p '' env "PATH=$PATH" "REPO_ROOT=$PWD" "OS_COMMON=$OS_COMMON" "FUNC=$fn" bash -c 'cd "$REPO_ROOT" && source "$OS_COMMON" && "$FUNC" "$@"' bash "$@"
 }
 
 generate_singbox_config() (
@@ -90,28 +129,38 @@ generate_singbox_config() (
 
 refresh_rule_sets() {
 	: "${GEODATA_DIR:?}" "${RULE_SET_DIR:?}"
-	[[ -s "$GEODATA_DIR/sing-box.zip" ]] || return 0
-	uv run --quiet python shared/extract_rule_sets.py "$GEODATA_DIR/sing-box.zip" "$RULE_SET_DIR" "$PROXIES_CONF"
+	uv run --quiet python shared/extract_rule_sets.py "$GEODATA_DIR/sing-box.zip" "$RULE_SET_DIR" "$PROXIES_CONF" "$@"
 }
 
 git_pull_if_clean() {
 	[[ -n "${NO_GIT:-}" ]] && return 0
+	if ! git diff --quiet -- "$PROXIES_CONF" || ! git diff --cached --quiet -- "$PROXIES_CONF"; then
+		echo "Error: cannot auto-commit $PROXIES_CONF with existing changes or an unreadable Git state." >&2
+		return 1
+	fi
 	local branch default unpushed
 	branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || return 0
-	default=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||') || return 0
-	if [[ "$branch" == "$default" ]]; then
+	default=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || return 0
+	if [[ "origin/$branch" == "$default" ]]; then
 		git diff --quiet || return 0
 		git diff --cached --quiet || return 0
-		unpushed=$(git log "origin/$branch..HEAD" --oneline 2>/dev/null) || true
-		[[ -z "$unpushed" ]] && git pull --ff-only
+		unpushed=$(git rev-list -1 "origin/$branch..HEAD" 2>/dev/null) || return 0
+		if [[ -z "$unpushed" ]]; then
+			git pull --ff-only
+		fi
 	fi
 }
 
 git_commit_and_push() {
 	[[ -n "${NO_GIT:-}" ]] && return 0
-	if ! git diff --quiet HEAD -- "$PROXIES_CONF"; then
-		git add "$PROXIES_CONF"
-		git commit -m "$1" -- "$PROXIES_CONF"
-		git push
+	local status
+	if git diff --quiet HEAD -- "$PROXIES_CONF"; then
+		return 0
+	else
+		status=$?
+		[[ "$status" -eq 1 ]] || return "$status"
 	fi
+	git add "$PROXIES_CONF" &&
+		git commit -m "$1" -- "$PROXIES_CONF" &&
+		git push
 }

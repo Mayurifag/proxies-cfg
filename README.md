@@ -5,14 +5,14 @@ Personal TUN-based transparent proxy setup. Single binary
 transport), driven entirely from subscription URLs.
 
 - No GUI, no tray app — runs as a system service.
-- Auto-installed in autostart (systemd / LaunchDaemon / Scheduled Task).
-- macOS setup captures the current PATH for scheduled geodata updates. Rerun `make setup` after moving or upgrading
-  versioned tools such as `uv`.
-- Three proxy routes + direct: Russian-only sites via one, blocked sites via another, everything else direct. The
-  `direct` routing tag also catches VPS panel domains (suffix match) so the proxy server itself is never tunneled.
+- Starts at boot on Linux and macOS, and at logon on Windows.
+- Linux and macOS setup save the current `PATH` for scheduled geodata updates. Rerun `make setup` if an upgrade moves a
+  tool such as `uv` to a new path.
+- Two proxy routes + direct: Russian-only sites via one, blocked sites via another, everything else direct. The `direct`
+  routing tag also catches VPS panel domains (suffix match) so the proxy server itself is never tunneled.
 - Proxy outbounds come from **subscription URLs** or inline URIs. Subscriptions are re-fetched on every `setup`.
 - runetfreedom geoip + geosite binary rule sets, refreshed daily and cached locally.
-- Currently supports hysteria2, VLESS/xhttp/Reality, and WireGuard endpoints.
+- Supports Hysteria2 and VLESS, including xhttp and Reality.
 - DNS-over-HTTPS to 1.1.1.1 / 8.8.8.8.
 - `secrets.json` (sub URLs, sudo passwords) and `proxies.conf` are
   [git-crypt](https://github.com/AGWA/git-crypt)-encrypted in repo (GPG mode); plaintext after `git-crypt unlock`.
@@ -20,11 +20,11 @@ transport), driven entirely from subscription URLs.
 
 ## Subscription format
 
-Each outbound's `sub_url` returns base64-encoded plaintext containing one or more `proxy://...` URIs (one per line). The
-first URI is parsed. Secrets may also use inline `uri` for static configs like WireGuard.
+Each outbound's `sub_url` returns base64-encoded text, with one proxy URI per line. Only the first URI is used. For
+static configs, you can set an inline `uri` instead.
 
-Supported schemes: `hysteria2://`, `vless://`, `wireguard://`. Both `ws`/`grpc` transports recognised; `xhttp` requires
-the `sing-box-extended` fork which is used in this repo.
+Supported schemes: `hysteria2://` and `vless://`. Both `ws`/`grpc` transports recognised; `xhttp` requires the
+`sing-box-extended` fork which is used in this repo.
 
 ### Dropped URI fields
 
@@ -38,16 +38,16 @@ All three are anti-detection polish, not auth — connections still succeed.
 
 ## Prerequisites
 
-| OS      | Required                                                       |
-| ------- | -------------------------------------------------------------- |
-| Linux   | `git-crypt`, `gnupg`, `gh`, `jq`, `uv`, `curl`, `systemd`      |
-| macOS   | `git-crypt`, `gnupg`, `gh`, `jq`, `uv`, brew `curl` for HTTP/3 |
-| Windows | `git-crypt`, `gnupg`, `gh`, `jq`, `uv`, `make`, `curl.exe`     |
+All platforms need Git, GNU Make, `git-crypt`, GnuPG, `gh`, `jq`, and `uv`.
 
-`uv` provides the Python interpreter (3.14, pinned via `.python-version`) plus dev tools (ruff) via `pyproject.toml` +
-`uv.lock`. No system Python needed — `uv python install` materialises 3.14 on first `uv run`. Plus a GPG keypair
-authorized to unlock the repo (see [Encrypted secrets](#encrypted-secrets)). Run `make doctor` after a fresh clone to
-verify everything is wired up.
+| OS      | Platform requirements                 |
+| ------- | ------------------------------------- |
+| Linux   | `curl` and systemd                    |
+| macOS   | Homebrew `curl` for HTTP/3 tests      |
+| Windows | PowerShell 7 (`pwsh.exe`), `curl.exe` |
+
+`uv` reads `.python-version` and installs Ruff from `uv.lock`. You do not need a system Python. You also need a GPG key
+that can unlock the repository. See [Encrypted secrets](#encrypted-secrets).
 
 GitHub downloads require `gh` authenticated to github.com.
 
@@ -71,22 +71,27 @@ Restore: `sudo cp /etc/pam.d/sudo_local.bak.proxiescfg /etc/pam.d/sudo_local`.
 
 ## Usage
 
-| Command                | Description                                  |
-| ---------------------- | -------------------------------------------- |
-| `make setup`           | install + start proxy                        |
-| `make teardown`        | stop + remove proxy                          |
-| `make restart`         | teardown + setup                             |
-| `make test`            | ci checks + full integration cycle           |
-| `make status`          | show proxy status                            |
-| `make logs`            | follow proxy log                             |
-| `make flush-dns`       | flush DNS cache                              |
-| `make update-geodata`  | refresh runetfreedom binary rule sets        |
-| `make generate-config` | print sing-box config to stdout (inspection) |
-| `make ci`              | shell + python + ruff + git-crypt status     |
-| `make doctor`          | verify all prereqs + repo state              |
-| `make unlock`          | git-crypt unlock (after fresh clone)         |
-| `make lock`            | git-crypt lock (purge plaintext from WT)     |
-| `make install-hooks`   | wire `.githooks/` (pre-commit crypto guard)  |
+| Command                | Description                                 |
+| ---------------------- | ------------------------------------------- |
+| `make setup`           | install + start proxy                       |
+| `make teardown`        | stop + remove proxy                         |
+| `make restart`         | teardown + setup                            |
+| `make test`            | ci checks + full integration cycle          |
+| `make status`          | show proxy status                           |
+| `make logs`            | follow proxy log                            |
+| `make flush-dns`       | flush DNS cache                             |
+| `make update-geodata`  | refresh runetfreedom binary rule sets       |
+| `make generate-config` | print sing-box config to stdout             |
+| `make ci`              | shell + python + ruff + git-crypt status    |
+| `make doctor`          | check tools and repository state            |
+| `make unlock`          | git-crypt unlock (after fresh clone)        |
+| `make lock`            | git-crypt lock (purge plaintext from WT)    |
+| `make install-hooks`   | wire `.githooks/` (pre-commit crypto guard) |
+
+`make generate-config` prints proxy credentials. Do not share its output.
+
+`make teardown` stops the proxy, removes its system integration, and flushes cached DNS answers. It leaves Wi-Fi, VPN,
+and custom DNS settings alone.
 
 ## Domains
 
@@ -98,21 +103,20 @@ make remove-domain domain=kremlin.ru
 make add-domain   # interactive prompt
 ```
 
-Routing tags: `proxy_ru`, `proxy_it`, `proxy_ipv6_it_novnc`, `direct` (built-in bypass). All `domains` entries are
-suffix-matched — `mayurifag.ru` catches `mayurifag.ru` and `*.mayurifag.ru`. Edits `proxies.conf` and restarts the
-proxy.
+Routing tags: `proxy_ru`, `proxy_it`, `direct` (built-in bypass). Domain entries match by suffix: `mayurifag.ru` matches
+`mayurifag.ru` and `*.mayurifag.ru`. These commands edit `proxies.conf` and restart the proxy.
 
-DNS returns synthetic IPv4 addresses so sing-box, not the browser, selects the real address family. For sites without an
-explicit domain/protocol route, sing-box uses only IPv4 when A records exist. IPv6-only sites fall back to
-`proxy_ipv6_it_novnc` after category/geoip rules. IPv4 connection failure does not trigger IPv6 fallback. Browser Secure
-DNS can bypass this policy. Fake-IP mappings persist in the platform runtime directory across restarts. Explicit
-WireGuard domain routes resolve through real DNS before entering the tunnel. Their AAAA queries bypass suppression,
-including the WireGuard endpoint's internal lookups. A queries still receive fake IPv4 addresses so IPv4-only clients
-can connect. `.test` names resolve through local DNS and route directly. Homelab names try the LAN DNS override, then
-fall back to encrypted public DNS when it is unavailable; the public address requires NetBird. Neither uses fake IPs.
-The NetBird control hostname also bypasses fake IPs, using encrypted DNS and direct routing because NetBird's protected
-dialer cannot reach synthetic addresses. The optional `homelab_domains` and `real_dns_direct_domains` lists in encrypted
-`secrets.json` define these suffixes.
+`make add-geosite` reads from the local rule-set archive. If the archive is missing or out of date, run
+`make update-geodata`.
+
+For public names, sing-box returns synthetic IPv4 addresses for A queries and uses DNS over HTTPS for AAAA queries. IPv6
+traffic follows the normal routing rules. Direct IPv6 connections require native IPv6 on the network; there is no
+separate IPv6 tunnel. Browser Secure DNS can bypass these DNS rules. Fake-IP mappings persist across restarts. `.test`
+names resolve through local DNS and route directly. Homelab names try the LAN DNS override, then fall back to encrypted
+public DNS when it is unavailable; the public address requires NetBird. Neither uses fake IPs. The NetBird control
+hostname also bypasses fake IPs, using encrypted DNS and direct routing because NetBird's protected dialer cannot reach
+synthetic addresses. The optional `homelab_domains` and `real_dns_direct_domains` lists in encrypted `secrets.json`
+define these suffixes.
 
 Config replacement is atomic: generation and `sing-box check` must both succeed before a working config is replaced.
 Failed or interrupted integration-test setup restores a previously running proxy. HTTP/3 checks use `--http3-only` and
@@ -123,15 +127,9 @@ each. Copy-and-truncate keeps the proxy running, but log lines written during ro
 such as an active Windows setup transcript, are skipped.
 
 `[<tag>.ip_versions]` accepts `4` or `6` catch-all routing rules. These match the incoming address family, not the
-resolved addresses; they are not needed for the IPv6-only fallback.
+resolved addresses.
 
-When an IPv6 catch-all exists, `direct` domain suffixes apply only to IPv4. This lets IPv6-only subdomains, such as
-provider noVNC hosts, use WireGuard without per-domain entries.
-
-Known IPv6-only test/provider domains may still be listed under `proxy_ipv6_it_novnc.domains` to override parent-domain
-direct rules. WireGuard defaults to MTU 1280 to avoid IPv6 TLS path-MTU stalls. Set `mtu` in the WireGuard URI to
-override it for a path known to support larger packets. WireGuard endpoints are egress-only: unsolicited inbound tunnel
-connections are rejected before routing, so the VPN cannot forward them to local services.
+When a proxy has an explicit IPv6 catch-all rule, `direct` domain suffixes apply only to IPv4.
 
 `[<tag>.protocols]` accepts sing-box sniffed protocol names. Current config routes `bittorrent` via `direct`, while
 HTTP/HTTPS tracker domains still follow normal domain/geosite/geoip rules and can go through a proxy.
@@ -188,16 +186,17 @@ stores ciphertext.
 ### Fresh clone (your GPG key already imported)
 
 ```sh
-# macOS
-brew install git-crypt gnupg jq uv
+# macOS (with Git and GNU Make already available)
+brew install git-crypt gnupg gh jq uv
 
 # Debian/Ubuntu
-sudo apt install git-crypt gnupg jq
+sudo apt install git make git-crypt gnupg gh jq curl
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Windows (winget)
-winget install AGWA.git-crypt GnuPG.GnuPG jqlang.jq astral-sh.uv
+# Windows (with Git and GNU Make already available)
+winget install AGWA.git-crypt GnuPG.GnuPG GitHub.cli jqlang.jq astral-sh.uv Microsoft.PowerShell
 
+gh auth login --hostname github.com
 git clone <url>
 cd proxies-cfg
 make unlock           # git-crypt unlock
@@ -218,8 +217,6 @@ git push
 
 ## Notes
 
-- DNS exposes synthetic IPv4; routing uses real IPv4 when available and sends otherwise-unmatched IPv6-only sites
-  through WireGuard.
 - BitTorrent peer traffic is routed direct by `[direct.protocols]`; tracker domains are not exempted and still follow
   normal proxy rules.
 - `twitch.tv` needs proxy for country restriction; CDN stays direct.

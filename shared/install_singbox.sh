@@ -14,18 +14,27 @@ extract_dir=$(dirname "$SINGBOX_BIN")
 sentinel="$extract_dir/.version"
 mkdir -p "$extract_dir" "$RUNTIME_DIR"
 
-resolved=$(github_latest_version "$SINGBOX_REPO" || true)
+tag=""
+if github_connect; then
+	tag=$(github_latest_tag "$SINGBOX_REPO" || true)
+fi
+resolved=${tag#v}
 
 current=""
 [[ -f "$sentinel" ]] && current=$(<"$sentinel")
 
-if [[ -z "$resolved" ]]; then
-	if [[ -x "$SINGBOX_BIN" && -n "$current" ]]; then
-		echo "[install_singbox] github unreachable; using local $current" >&2
-		exit 0
+use_local() {
+	if [[ -x "$SINGBOX_BIN" ]]; then
+		echo "[install_singbox] $1; using local ${current:-binary}" >&2
+		return 0
 	fi
-	echo "[install_singbox] github unreachable and no local binary" >&2
-	exit 1
+	echo "[install_singbox] $1 and no local binary" >&2
+	return 1
+}
+
+if [[ -z "$resolved" ]]; then
+	use_local 'GitHub release lookup failed'
+	exit 0
 fi
 
 if [[ -x "$SINGBOX_BIN" && "$current" == "$resolved" ]]; then
@@ -40,25 +49,18 @@ else
 fi
 
 asset="sing-box-$resolved-$SINGBOX_ARCH.tar.gz"
-tar_path="$RUNTIME_DIR/$asset"
-extract_tmp="$RUNTIME_DIR/sing-box-$resolved-$SINGBOX_ARCH.extract"
-
-rm -rf "$extract_tmp" "$tar_path.tmp"
+staging=$(mktemp -d "$RUNTIME_DIR/.sing-box.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+mkdir "$staging/extracted"
 echo "[install_singbox] downloading $asset" >&2
-github_release_download "$SINGBOX_REPO" "v$resolved" "$asset" "$tar_path.tmp"
-mv "$tar_path.tmp" "$tar_path"
-mkdir -p "$extract_tmp"
-/usr/bin/env tar -xzf "$tar_path" -C "$extract_tmp" --strip-components=1
-[[ -x "$extract_tmp/sing-box" ]] || {
-	echo "[install_singbox] sing-box missing after extract" >&2
-	exit 1
-}
-
-rm -rf "${extract_dir:?}"/* "$sentinel"
-mv "$extract_tmp"/* "$extract_dir"/
-rm -rf "$extract_tmp"
-rm -f "$RUNTIME_DIR"/sing-box-*.tar.gz
+if ! github_release_download "$SINGBOX_REPO" "$tag" "$asset" "$staging/$asset" ||
+	! tar -xzf "$staging/$asset" -C "$staging/extracted" --strip-components=1 ||
+	[[ ! -x "$staging/extracted/sing-box" ]]; then
+	use_local 'sing-box download or extraction failed'
+	exit 0
+fi
+if [[ "$OSTYPE" == darwin* ]]; then
+	xattr -d com.apple.quarantine "$staging/extracted/sing-box" 2>/dev/null || true
+fi
+mv -f "$staging/extracted/sing-box" "$SINGBOX_BIN"
 echo "$resolved" >"$sentinel"
-
-[[ "$(uname)" == Darwin ]] && xattr -d com.apple.quarantine "$SINGBOX_BIN" 2>/dev/null || true
-chmod +x "$SINGBOX_BIN"

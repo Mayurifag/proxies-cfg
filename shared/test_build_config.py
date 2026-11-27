@@ -6,6 +6,7 @@ import base64
 import unittest
 from io import BytesIO
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import build_config
@@ -41,6 +42,19 @@ class BuildConfigTest(unittest.TestCase):
         assert error is not None
         assert str(error) == "unsupported proxy URI scheme"
 
+    def test_config_builder_redacts_malformed_outbound_values(self) -> None:
+        uri = "vless://unused@proxy.example:invalid-test-value"
+        error = None
+        try:
+            build_config._proxy({"uri": uri}, "test")
+        except SystemExit as exc:
+            error = exc
+        assert error is not None
+        assert (
+            error.code == "Could not fetch or parse the outbound for test (ValueError)"
+        )
+        assert error.__suppress_context__
+
     def test_geodata_uses_binary_rule_sets(self) -> None:
         proxies = {"direct": {"geosites": ["example"], "geoips": ["xx"]}}
         with patch.object(build_config, "load", return_value=proxies):
@@ -60,16 +74,6 @@ class BuildConfigTest(unittest.TestCase):
                 "path": "/runtime/rule-sets/geosite-example.srs",
             },
         ]
-
-    def test_wireguard_mtu_defaults_to_ipv6_minimum_and_accepts_uri_override(
-        self,
-    ) -> None:
-        uri = "wireguard://unused@192.0.2.1?publickey=unused&address=2001:db8::1/128"
-        assert build_config.sub_parse.parse_wireguard(uri, "check")["mtu"] == 1280
-        assert (
-            build_config.sub_parse.parse_wireguard(uri + "&mtu=1408", "check")["mtu"]
-            == 1408
-        )
 
     def test_endpoint_resolution_uses_real_dns_while_fake_ip_is_active(self) -> None:
         response = BytesIO(b'{"Status":0,"Answer":[{"type":1,"data":"192.0.2.10"}]}')
@@ -94,115 +98,93 @@ class BuildConfigTest(unittest.TestCase):
 
         assert build_config._missing_outbounds(proxies, secrets) == ["proxy_it"]
 
-    def test_wireguard_aaaa_bypasses_nodata_without_disabling_fake_a(self) -> None:
-        proxies = {"proxy_ipv6_it_novnc": {"domains": ["ntc.party"]}}
-        secrets = {"proxy_ipv6_it_novnc": {"uri": "unused"}}
+    def test_independent_subscriptions_overlap_without_reordering_outbounds(
+        self,
+    ) -> None:
+        proxies = {"proxy_ru": {}, "proxy_it": {}}
+        secrets = {tag: {"sub_url": f"https://{tag}.example/sub"} for tag in proxies}
+        requests = Barrier(2, timeout=5)
+
+        def fetch(_url: str, tag: str) -> dict:
+            requests.wait()
+            return {"type": "vless", "tag": tag}
+
+        with (
+            patch.object(build_config, "load", return_value=proxies),
+            patch.object(build_config, "_resolve_ipv4", return_value=["192.0.2.1"]),
+            patch.object(build_config.sub_parse, "fetch_outbound", side_effect=fetch),
+        ):
+            config = build_config.build("unused", secrets, "/runtime/rule-sets")
+
+        assert [out["tag"] for out in config["outbounds"]] == [
+            "direct",
+            "proxy_it",
+            "proxy_ru",
+        ]
+
+    def test_same_host_does_not_fetch_next_subscription_on_failure(self) -> None:
+        proxies = {"proxy_it": {}, "proxy_ru": {}}
+        secrets = {
+            "proxy_it": {"sub_url": "https://panel.example/a"},
+            "proxy_ru": {"sub_url": "https://PANEL.example./b"},
+        }
+        error = None
         with (
             patch.object(build_config, "load", return_value=proxies),
             patch.object(
-                build_config,
-                "_proxy",
-                return_value={"type": "wireguard", "tag": "proxy_ipv6_it_novnc"},
-            ),
-            patch.object(build_config, "_endpoint_ips", return_value=[]),
+                build_config.sub_parse, "fetch_outbound", side_effect=OSError
+            ) as fetch,
         ):
-            config = build_config.build("unused", secrets, "/runtime/rule-sets")
-        assert config["dns"]["rules"][1] == {
-            "domain_suffix": ["ntc.party"],
-            "query_type": ["AAAA"],
-            "server": "doh-google",
-        }
-        assert config["dns"]["rules"][-1] == {
-            "query_type": ["A"],
-            "action": "route",
-            "server": "fakeip",
-        }
-        assert config["route"]["rules"][0] == {
-            "inbound": ["proxy_ipv6_it_novnc"],
-            "action": "reject",
-        }
-        assert config["dns"]["rules"][0] == config["route"]["rules"][0]
+            try:
+                build_config.build("unused", secrets, "/runtime/rule-sets")
+            except SystemExit as exc:
+                error = exc
+        assert error is not None
+        assert "outbound for proxy_it" in str(error)
+        fetch.assert_called_once_with("https://panel.example/a", "proxy_it")
 
-    def test_route_rules_keep_explicit_novnc_domain_before_direct_parent(self) -> None:
+    def test_specific_proxy_domain_precedes_direct_parent(self) -> None:
         proxies = {
-            "direct": {"domains": ["c1vhosting.it"]},
-            "proxy_ipv6_it_novnc": {
-                "domains": ["pom3.c1vhosting.it"],
-            },
+            "direct": {"domains": ["example.test"]},
+            "proxy_it": {"domains": ["proxy.example.test"]},
         }
 
         rules = build_config._route_rules(proxies)
 
-        assert rules[:3] == [
+        assert rules[:2] == [
             {
-                "domain_suffix": ["pom3.c1vhosting.it"],
-                "action": "resolve",
-                "server": "doh-google",
-                "strategy": "prefer_ipv4",
+                "domain_suffix": ["proxy.example.test"],
+                "outbound": "proxy_it",
             },
             {
-                "domain_suffix": ["pom3.c1vhosting.it"],
-                "outbound": "proxy_ipv6_it_novnc",
-            },
-            {
-                "domain_suffix": ["c1vhosting.it"],
+                "domain_suffix": ["example.test"],
                 "outbound": "direct",
             },
         ]
 
-    def test_dns_uses_fake_ipv4_and_returns_nodata_for_aaaa(self) -> None:
-        rules = build_config._fakeip_dns_rules()
+    def test_dns_uses_fake_ipv4_and_passes_public_aaaa_to_doh(self) -> None:
+        with patch.object(build_config, "load", return_value={"direct": {}}):
+            dns = build_config.build("unused", {}, "/runtime/rule-sets")["dns"]
 
-        assert rules == [
-            {
-                "query_type": ["AAAA"],
-                "action": "predefined",
-                "rcode": "NOERROR",
-                "answer": [],
-            },
-            {
-                "query_type": ["A"],
-                "action": "route",
-                "server": "fakeip",
-            },
+        assert dns["rules"] == [
+            {"query_type": ["A"], "action": "route", "server": "fakeip"},
         ]
+        servers = {server["tag"]: server for server in dns["servers"]}
+        assert servers[dns["final"]]["type"] == "https"
 
-    def test_explicit_ipv6_domains_do_not_add_ipv6_catch_all(self) -> None:
-        proxies = {
-            "direct": {},
-            "proxy_ipv6_it_novnc": {"domains": ["ntc.party", "pom3.c1vhosting.it"]},
-        }
-
-        rules = build_config._route_rules(proxies)
-
-        assert {"ip_version": 6, "outbound": "proxy_ipv6_it_novnc"} not in rules
-
-    def test_resolve_filters_ipv4_before_geoip_and_ipv6_fallback(self) -> None:
+    def test_geosite_precedes_resolution_and_geoip_follows_it(self) -> None:
         proxies = {
             "direct": {},
             "proxy_ru": {"geosites": ["tld-ru"], "geoips": ["ru"]},
-            "proxy_ipv6_it_novnc": {"domains": ["ntc.party"]},
         }
 
         rules = build_config._route_rules(proxies)
 
-        assert rules[2:] == [
+        assert rules == [
             {"rule_set": ["geosite-tld-ru"], "outbound": "proxy_ru"},
             {"action": "resolve", "server": "doh-google", "strategy": "prefer_ipv4"},
-            {
-                "ip_cidr": ["0.0.0.0/0"],
-                "action": "resolve",
-                "server": "doh-google",
-                "strategy": "ipv4_only",
-            },
             {"rule_set": ["geoip-ru"], "outbound": "proxy_ru"},
-            {"ip_cidr": ["::/0"], "outbound": "proxy_ipv6_it_novnc"},
         ]
-
-    def test_no_ipv6_fallback_without_configured_outbound(self) -> None:
-        rules = build_config._route_rules({"direct": {}})
-
-        assert not any(rule.get("outbound") == "proxy_ipv6_it_novnc" for rule in rules)
 
     def test_endpoint_bypass_matches_raw_and_resolved_addresses(self) -> None:
         rules = build_config._route_rules(
@@ -286,7 +268,7 @@ class BuildConfigTest(unittest.TestCase):
 
         assert config["dns"]["rules"] == [
             {"domain_suffix": ["test"], "server": "local"},
-            *build_config._fakeip_dns_rules(),
+            {"query_type": ["A"], "action": "route", "server": "fakeip"},
         ]
         assert all(rule.get("domain_suffix") != [] for rule in config["route"]["rules"])
 

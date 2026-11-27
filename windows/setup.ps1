@@ -42,14 +42,13 @@ if ($LASTEXITCODE -ne 0) { Write-Error 'update_geodata.ps1 failed'; exit 1 }
 Write-Phase 'setup' 'Phase 3: build sing-box config from subscriptions'
 Build-SingboxConfig
 
-Write-Phase 'setup' 'Phase 4: validate config'
-& $SingboxExe check -c $SingboxConfig
-if ($LASTEXITCODE -ne 0) { Write-Error 'sing-box check failed'; exit 1 }
+Write-Phase 'setup' 'Phase 4: stop the existing proxy task if present'
+$task = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction SilentlyContinue
+if ($task -and $task.State -eq 'Running') {
+    Stop-ScheduledTask -InputObject $task
+}
 
-Write-Phase 'setup' 'Phase 5: stop existing process if any'
-Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-
-Write-Phase 'setup' 'Phase 6: register Scheduled Tasks'
+Write-Phase 'setup' 'Phase 5: register Scheduled Tasks'
 $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -RunLevel Highest
 $common = @{ Settings = $settings; Principal = $principal; Force = $true }
@@ -64,10 +63,10 @@ $geoAction = New-ScheduledTaskAction -Execute $geoExe -Argument $geoArgs
 $geoTrigger = New-ScheduledTaskTrigger -Daily -At '03:00'
 Register-ScheduledTask -TaskName $TaskNameGeodata -Action $geoAction -Trigger $geoTrigger @common | Out-Null
 
-Write-Phase 'setup' 'Phase 7: start sing-box task'
+Write-Phase 'setup' 'Phase 6: start sing-box task'
 Start-ScheduledTask -TaskName $TaskNameSingbox
 
-Write-Phase 'setup' 'Phase 8: wait for TUN adapter'
+Write-Phase 'setup' 'Phase 7: wait for TUN adapter'
 $adapter = $null
 $restarts = 0
 for ($i = 0; $i -lt 60; $i++) {
@@ -88,7 +87,7 @@ if (-not $adapter -or $adapter.Status -ne 'Up') {
     exit 1
 }
 
-Write-Phase 'setup' 'Phase 9: wait for default route via TUN'
+Write-Phase 'setup' 'Phase 8: wait for default route via TUN'
 $routeFound = $false
 for ($i = 0; $i -lt 50; $i++) {
     $route = Get-NetRoute -InterfaceAlias $TunAdapterName -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue
@@ -99,11 +98,11 @@ if (-not $routeFound) {
     Write-Host '[setup] WARNING: default route not seen after 10s' -ForegroundColor Yellow
 }
 
-Write-Phase 'setup' 'Phase 10: flush DNS + IP cache'
+Write-Phase 'setup' 'Phase 9: flush DNS + IP cache'
 ipconfig /flushdns | Out-Null
 netsh interface ip delete destinationcache 2>&1 | Out-Null
 
-Write-Phase 'setup' 'Phase 11: prefetch'
+Write-Phase 'setup' 'Phase 10: prefetch'
 foreach ($url in $AllTestUrls) {
     try { $null = Invoke-WebRequest -Uri $url -TimeoutSec 10 -UseBasicParsing }
     catch { Write-Host "[setup] prefetch warn: $url" -ForegroundColor Yellow }

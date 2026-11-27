@@ -16,25 +16,23 @@ if (-not (Test-Path $GeodataDir)) { New-Item -ItemType Directory -Path $GeodataD
 if (-not (Test-Path $RuleSetDir)) { New-Item -ItemType Directory -Path $RuleSetDir | Out-Null }
 
 $Archive = Join-Path $GeodataDir 'sing-box.zip'
-$Temporary = "$Archive.tmp"
+$Temporary = "$Archive.$([guid]::NewGuid().ToString('N')).tmp"
 
 function Test-NeedsUpdate {
     param([string]$Path)
-    if (-not (Test-Path $Path)) { return $true }
-    $age = (Get-Date) - (Get-Item $Path).LastWriteTime
-    return $age.TotalSeconds -gt 86400
+    $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    return -not $item -or $item.Length -eq 0 -or $item.LastWriteTime -lt (Get-Date).AddDays(-1)
 }
 
 try {
     if (Test-NeedsUpdate $Archive) {
         try {
             Write-Phase 'geodata' 'downloading sing-box rule sets'
-            $version = Get-GithubLatestVersion -Repo $GeodataRepo
-            if (-not $version) { throw 'Could not resolve the geodata release.' }
-            Invoke-GithubReleaseDownload -Repo $GeodataRepo -Tag $version -Asset 'sing-box.zip' -Destination $Temporary
-            if ((Get-Item $Temporary).Length -eq 0) { throw 'Rule-set archive is empty.' }
-            Invoke-Python -Arguments @('-m', 'zipfile', '-t', $Temporary) | Out-Null
-            Invoke-Python -Arguments @((Join-Path $RepoRoot 'shared\extract_rule_sets.py'), $Temporary, $RuleSetDir, $ProxiesConf) | Out-Null
+            if (-not (Test-GithubAuth)) { throw 'Authenticated gh unavailable.' }
+            $tag = Get-GithubLatestTag -Repo $GeodataRepo
+            if (-not $tag) { throw 'Could not resolve the geodata release.' }
+            Invoke-GithubReleaseDownload -Repo $GeodataRepo -Tag $tag -Asset 'sing-box.zip' -Destination $Temporary
+            Invoke-Python -Arguments @((Join-Path $RepoRoot 'shared\extract_rule_sets.py'), $Temporary, $RuleSetDir, $ProxiesConf, '--check-archive') | Out-Null
             [System.IO.File]::Move($Temporary, $Archive, $true)
             return
         } catch {

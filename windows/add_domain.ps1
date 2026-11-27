@@ -7,8 +7,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Domain = '',
-    [string]$Proxy  = ''
+    [string]$Domain = $env:PROXIES_CFG_DOMAIN,
+    [string]$Proxy  = $env:PROXIES_CFG_PROXY
 )
 . "$PSScriptRoot\common.ps1"
 
@@ -25,25 +25,7 @@ if ([string]::IsNullOrWhiteSpace($Domain)) {
 }
 $Domain = Format-Domain $Domain
 
-$tagsArgs = @((Join-Path $RepoRoot 'shared\proxies_conf.py'), 'tags', $ProxiesConf)
-$tags = @(Invoke-Python -Arguments $tagsArgs | Where-Object { $_ })
-if ($tags.Count -eq 0) { Write-Error 'No proxy tags found'; exit 1 }
-
-if ([string]::IsNullOrWhiteSpace($Proxy)) {
-    Write-Host 'Available proxy tags:'
-    for ($i = 0; $i -lt $tags.Count; $i++) { Write-Host "  $($i+1)) $($tags[$i])" }
-    do {
-        $choice = Read-Host "Select proxy by number (1-$($tags.Count))"
-    } until ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $tags.Count)
-    $Proxy = $tags[[int]$choice - 1]
-} elseif ($Proxy -match '^\d+$') {
-    $idx = [int]$Proxy
-    if ($idx -lt 1 -or $idx -gt $tags.Count) { Write-Error "Invalid number $Proxy"; exit 1 }
-    $Proxy = $tags[$idx - 1]
-} elseif ($tags -notcontains $Proxy) {
-    Write-Error "Invalid proxy tag: $Proxy. Valid: $($tags -join ', ')"
-    exit 1
-}
+$Proxy = Select-RoutingProxy $Proxy
 
 $addArgs = @(
     (Join-Path $RepoRoot 'shared\proxies_conf.py'),

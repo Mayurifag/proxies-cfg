@@ -28,10 +28,14 @@ def rotate(path: Path) -> None:
             previous = path.with_name(f"{path.name}.{index}")
             if previous.exists():
                 previous.replace(path.with_name(f"{path.name}.{index + 1}"))
-        current.seek(-LIMIT, 2)
-        current.readline()
+        current.seek(-LIMIT - 1, 2)
+        tail = current.read(LIMIT + 1)
+        start = 1
+        # Drop a partial first line only if there is data after it.
+        if not tail.startswith(b"\n") and (newline := tail.find(b"\n", 1, -1)) != -1:
+            start = newline + 1
         with path.with_name(f"{path.name}.1").open("wb") as archive:
-            archive.write(current.read(LIMIT))
+            archive.write(memoryview(tail)[start:])
         current.seek(0)
         current.truncate()
     print(f"Rotated {path.name}; retained at most {BACKUPS} archives of {LIMIT} bytes")

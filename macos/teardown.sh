@@ -8,38 +8,37 @@ assert_root "$@"
 for label in "${LABELS[@]}"; do
 	if launchctl bootout "system/$label" 2>/dev/null; then
 		echo "[teardown] booted out $label"
+	elif launchctl print "system/$label" >/dev/null 2>&1; then
+		echo "Error: could not unload $label." >&2
+		exit 1
 	fi
 	rm -f "$LAUNCH_DAEMON_DIR/$label.plist"
 done
 
-for resolver in /etc/resolver/*; do
-	[[ -f "$resolver" ]] || continue
-	if grep -qF '# proxies-cfg' "$resolver"; then
+for resolver in "$RESOLVER_DIR"/*; do
+	if is_proxy_resolver "$resolver"; then
 		rm -f "$resolver"
 	fi
 done
 
-pkill -TERM -x sing-box 2>/dev/null || true
-
-deadline=$(($(date +%s) + 10))
-while (($(date +%s) < deadline)); do
-	pgrep -x sing-box >/dev/null || break
-	sleep 1
-done
-pgrep -x sing-box >/dev/null && pkill -KILL -x sing-box 2>/dev/null || true
-
 deadline=$(($(date +%s) + 5))
 while (($(date +%s) < deadline)); do
-	ifconfig | grep -qE "inet $TUN_INET" || break
+	utun=$(find_proxy_utun)
+	[[ -n "$utun" ]] || break
 	sleep 1
 done
 
 dirty=()
-pgrep -x sing-box >/dev/null && dirty+=('sing-box still running')
-ifconfig | grep -qE "inet $TUN_INET" && dirty+=("utun with $TUN_INET still present")
+utun=$(find_proxy_utun)
+[[ -n "$utun" ]] && dirty+=("$utun with $TUN_INET still present")
 for label in "${LABELS[@]}"; do
 	[[ -f "$LAUNCH_DAEMON_DIR/$label.plist" ]] && dirty+=("plist $label")
+	launchctl print "system/$label" >/dev/null 2>&1 && dirty+=("job $label still loaded")
 done
+
+if ! flush_dns_cache; then
+	dirty+=('could not flush the macOS DNS cache')
+fi
 
 if ((${#dirty[@]} == 0)); then
 	echo 'Teardown complete.'

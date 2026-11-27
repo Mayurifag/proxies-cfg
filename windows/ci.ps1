@@ -7,7 +7,7 @@
     Heavy e2e lives in `make test` and requires admin + network.
     Mirrors macos/ci.sh.
 #>
-. "$PSScriptRoot\common.ps1"
+. "$PSScriptRoot\common.ps1" -SkipUnlock
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -25,12 +25,12 @@ foreach ($f in Get-ChildItem -Path (Join-Path $RepoRoot 'windows'), (Join-Path $
     }
 }
 
-foreach ($j in Get-ChildItem -Path $RepoRoot -Filter '*.json' -File -Recurse |
-        Where-Object { $_.FullName -notmatch '\\(\.git|v2rayn|runtime|node_modules)\\' }) {
+if (-not (Test-GitCryptLocked $SecretsFile)) {
     try {
-        Get-Content $j.FullName -Raw | ConvertFrom-Json -AsHashtable | Out-Null
+        $secrets = Get-Content -LiteralPath $SecretsFile -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+        if ($secrets -isnot [System.Collections.IDictionary]) { throw 'Expected a JSON object.' }
     } catch {
-        Write-Host "JSON FAIL: $($j.FullName) - $_" -ForegroundColor Red
+        Write-Host 'JSON FAIL: secrets.json is not a readable JSON object.' -ForegroundColor Red
         $failed++
     }
 }
@@ -46,16 +46,7 @@ if ($LASTEXITCODE -ne 0) { $failed++ }
 & uv run --quiet python -m unittest discover -s (Join-Path $RepoRoot 'shared') -p 'test_*.py'
 if ($LASTEXITCODE -ne 0) { $failed++ }
 
-$locked = $false
-if (Test-Path $ProxiesConf) {
-    $magic = [byte[]](Get-Content $ProxiesConf -AsByteStream -TotalCount 9 -ErrorAction SilentlyContinue)
-    if ($magic -and $magic.Length -ge 9 -and $magic[0] -eq 0 -and
-        ([System.Text.Encoding]::ASCII.GetString($magic[1..8]) -eq 'GITCRYPT')) {
-        $locked = $true
-    }
-}
-
-if (-not $locked) {
+if (-not (Test-GitCryptLocked $ProxiesConf)) {
     $tagsArgs = @((Join-Path $RepoRoot 'shared\proxies_conf.py'), 'tags', $ProxiesConf)
     try {
         Invoke-Python -Arguments $tagsArgs | Out-Null

@@ -61,3 +61,18 @@ class RotateLogsTest(unittest.TestCase):
             archives = list(log.parent.glob("*.log.*"))
             assert len(archives) == 3
             assert all(path.stat().st_size <= 64 for path in archives)
+
+    def test_rotation_retains_aligned_tail_and_oversized_last_line(self) -> None:
+        for content, expected in (
+            (b"old\n123\n456\n", b"123\n456\n"),
+            (b"old\n0123456789\n", b"3456789\n"),
+        ):
+            with (
+                self.subTest(content=content),
+                tempfile.TemporaryDirectory() as temporary,
+                patch.object(rotate_logs, "LIMIT", 8),
+            ):
+                log = Path(temporary) / "singbox.log"
+                log.write_bytes(content)
+                rotate_logs.rotate(log)
+                assert log.with_suffix(".log.1").read_bytes() == expected

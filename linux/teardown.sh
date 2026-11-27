@@ -5,25 +5,32 @@ source linux/common.sh
 
 assert_root "$@"
 
-systemctl disable --now proxies-cfg-geodata.timer 2>/dev/null || true
-systemctl stop "$SERVICE_NAME" 2>/dev/null || true
-systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+stop_unit() {
+	local unit="$1" load_state
+	if systemctl stop "$unit" 2>/dev/null; then
+		return 0
+	fi
+	load_state=$(systemctl show "$unit" --property=LoadState --value) || return "$?"
+	if [[ "$load_state" != not-found ]]; then
+		echo "Error: could not stop $unit." >&2
+		return 1
+	fi
+}
+
+stop_unit proxies-cfg-geodata.timer
+stop_unit proxies-cfg-geodata.service
+stop_unit "$SERVICE_NAME"
+systemctl disable proxies-cfg-geodata.timer "$SERVICE_NAME" 2>/dev/null || true
 rm -f "/etc/systemd/system/$SERVICE_NAME.service" \
 	/etc/systemd/system/proxies-cfg-geodata.service \
 	/etc/systemd/system/proxies-cfg-geodata.timer
 
 systemctl daemon-reload
 
-deadline=$(($(date +%s) + 5))
-while (($(date +%s) < deadline)); do
-	pgrep -x sing-box >/dev/null || break
-	sleep 1
-done
-pgrep -x sing-box >/dev/null && pkill -KILL -x sing-box 2>/dev/null || true
-
-# Belt-and-suspenders: SIGKILL skips graceful nftables/route cleanup.
-nft list table inet sing-box >/dev/null 2>&1 && nft delete table inet sing-box 2>/dev/null || true
-
 bash linux/ufw.sh remove
+
+if systemctl is-active --quiet systemd-resolved.service; then
+	resolvectl flush-caches
+fi
 
 echo '[teardown] complete'

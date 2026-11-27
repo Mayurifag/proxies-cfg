@@ -10,21 +10,20 @@ uv run --quiet python shared/rotate_logs.py "$(dirname "$SINGBOX_LOG")"
 mkdir -p "$GEODATA_DIR" "$RULE_SET_DIR"
 
 ARCHIVE="$GEODATA_DIR/sing-box.zip"
-TEMPORARY="$ARCHIVE.tmp"
 PROXIES_CONF=${PROXIES_CONF:-proxies.conf}
-trap 'rm -f "$TEMPORARY"' EXIT
 
 # `find -mtime -1` works on both BSD and GNU find.
 fresh() { [[ -s "$1" && -n "$(find "$1" -mtime -1 2>/dev/null)" ]]; }
 
 if ! fresh "$ARCHIVE"; then
+	TEMPORARY=$(mktemp "$ARCHIVE.XXXXXX")
+	trap 'rm -f "$TEMPORARY"' EXIT
 	echo 'Downloading sing-box rule sets...' >&2
-	version=$(github_latest_version "$GEODATA_REPO" || true)
-	if [[ -n "$version" ]] &&
-		github_release_download "$GEODATA_REPO" "$version" sing-box.zip "$TEMPORARY" &&
-		[[ -s "$TEMPORARY" ]] &&
-		uv run --quiet python -m zipfile -t "$TEMPORARY" >/dev/null &&
-		uv run --quiet python shared/extract_rule_sets.py "$TEMPORARY" "$RULE_SET_DIR" "$PROXIES_CONF"; then
+	if github_connect &&
+		tag=$(github_latest_tag "$GEODATA_REPO") &&
+		github_release_download "$GEODATA_REPO" "$tag" sing-box.zip "$TEMPORARY" &&
+		uv run --quiet python shared/extract_rule_sets.py "$TEMPORARY" "$RULE_SET_DIR" "$PROXIES_CONF" --check-archive; then
+		chmod 644 "$TEMPORARY"
 		mv "$TEMPORARY" "$ARCHIVE"
 		exit 0
 	elif [[ -s "$ARCHIVE" ]]; then
