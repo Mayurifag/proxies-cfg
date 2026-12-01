@@ -49,19 +49,19 @@ if ($task -and $task.State -eq 'Running') {
 }
 
 Write-Phase 'setup' 'Phase 5: register Scheduled Tasks'
-$settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1)
+$settings = @{ Hidden = $true; AllowStartIfOnBatteries = $true; DontStopIfGoingOnBatteries = $true; RestartCount = 99; RestartInterval = (New-TimeSpan -Minutes 1) }
 $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -RunLevel Highest
-$common = @{ Settings = $settings; Principal = $principal; Force = $true }
+$common = @{ Principal = $principal; Force = $true }
 
 $singboxAction  = New-ScheduledTaskAction -Execute $SingboxExe -Argument "run -c `"$SingboxConfig`"" -WorkingDirectory $RuntimeDir
 $singboxTrigger = New-ScheduledTaskTrigger -AtLogOn
-Register-ScheduledTask -TaskName $TaskNameSingbox -Action $singboxAction -Trigger $singboxTrigger @common | Out-Null
+Register-ScheduledTask -TaskName $TaskNameSingbox -Action $singboxAction -Trigger $singboxTrigger -Settings (New-ScheduledTaskSettingsSet @settings -ExecutionTimeLimit ([TimeSpan]::Zero)) @common | Out-Null
 
 $geoExe = (Get-Command pwsh -ErrorAction Stop).Source
 $geoArgs = "-NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSScriptRoot\update_geodata.ps1`""
 $geoAction = New-ScheduledTaskAction -Execute $geoExe -Argument $geoArgs
 $geoTrigger = New-ScheduledTaskTrigger -Daily -At '03:00'
-Register-ScheduledTask -TaskName $TaskNameGeodata -Action $geoAction -Trigger $geoTrigger @common | Out-Null
+Register-ScheduledTask -TaskName $TaskNameGeodata -Action $geoAction -Trigger $geoTrigger -Settings (New-ScheduledTaskSettingsSet @settings) @common | Out-Null
 
 Write-Phase 'setup' 'Phase 6: start sing-box task'
 Start-ScheduledTask -TaskName $TaskNameSingbox

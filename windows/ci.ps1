@@ -55,16 +55,12 @@ if (-not (Test-GitCryptLocked $ProxiesConf)) {
         $failed++
     }
 
-    if (Get-Command git-crypt -ErrorAction SilentlyContinue) {
-        $crypt = & git-crypt status 2>&1
-        if ($crypt -cmatch 'NOT ENCRYPTED') {
-            Write-Host "GIT-CRYPT FAIL: tracked file is staged plaintext. Run 'git-crypt status -f'." -ForegroundColor Red
-            $failed++
-        }
-    }
 } else {
     Write-Host '[windows] proxies.conf locked — skipping plaintext-dependent checks'
 }
+
+& git-crypt status -e | Out-Null
+if ($LASTEXITCODE -ne 0) { $failed++ }
 
 if ($failed -gt 0) {
     Write-Error "windows ci: $failed file(s) failed"

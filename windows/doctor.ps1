@@ -36,7 +36,7 @@ Check 'GPG [E] subkey'    { $r = & gpg --list-secret-keys --with-subkey-fingerpr
 Section 'repo state'
 Check 'unlocked: secrets.json' { Get-Content -Raw $SecretsFile | ConvertFrom-Json | Out-Null } 'git-crypt unlock'
 Check 'unlocked: proxies.conf' { $a = @((Join-Path $RepoRoot 'shared\proxies_conf.py'), 'tags', $ProxiesConf); Invoke-Python -Arguments $a | Out-Null } 'git-crypt unlock'
-Check 'git-crypt status clean' { $s = & git-crypt status 2>&1; if ($s -cmatch 'NOT ENCRYPTED') { throw 'plaintext staged' } } 'git-crypt status -f'
+Check 'git-crypt status clean' { & git-crypt status -e } 'git-crypt status -e'
 
 Section 'consistency'
 Check 'secrets covers proxies tags' {

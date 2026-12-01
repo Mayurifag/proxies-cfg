@@ -20,6 +20,6 @@ else
 fi
 uv run --quiet python shared/proxies_conf.py add-geosite "$PROXY" "$GEOSITE" "$PROXIES_CONF"
 
-git_commit_and_push "chore(routing): add geosite $GEOSITE to $PROXY"
+git_commit_and_push "chore(routing): add-geosite"
 
 "$RESTART_HOOK"

@@ -28,7 +28,7 @@ $rmArgs = @(
 )
 Invoke-Python -Arguments $rmArgs
 
-Invoke-GitCommitAndPush "chore(routing): remove $Domain"
+Invoke-GitCommitAndPush "chore(routing): remove-domain"
 
 Write-Host 'Restarting proxy...'
 Restart-Proxy

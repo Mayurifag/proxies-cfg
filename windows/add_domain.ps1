@@ -33,7 +33,7 @@ $addArgs = @(
 )
 Invoke-Python -Arguments $addArgs
 
-Invoke-GitCommitAndPush "chore(routing): add $Domain to $Proxy"
+Invoke-GitCommitAndPush "chore(routing): add-domain"
 
 Write-Host 'Restarting proxy...'
 Restart-Proxy

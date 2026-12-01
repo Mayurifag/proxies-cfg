@@ -38,7 +38,7 @@ $addArgs = @(
 )
 Invoke-Python -Arguments $addArgs
 
-Invoke-GitCommitAndPush "chore(routing): add geosite $Geosite to $Proxy"
+Invoke-GitCommitAndPush "chore(routing): add-geosite"
 
 Write-Host 'Restarting proxy...'
 Restart-Proxy

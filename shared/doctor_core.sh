@@ -34,7 +34,7 @@ check 'GPG [E] subkey' 'gpg --list-secret-keys --with-colons 2>/dev/null | awk -
 section 'repo state'
 check 'unlocked: secrets.json' 'uv run --quiet python -c "import json; json.load(open(\"secrets.json\"))"' 'git-crypt unlock'
 check 'unlocked: proxies.conf' 'uv run --quiet python shared/proxies_conf.py tags proxies.conf' 'git-crypt unlock'
-check 'git-crypt status clean' '! git-crypt status 2>&1 | grep -qF "NOT ENCRYPTED"' 'git-crypt status -f'
+check 'git-crypt status clean' 'git-crypt status -e' 'git-crypt status -e'
 
 section 'consistency'
 check 'secrets covers proxies tags' 'uv run --quiet python -c "

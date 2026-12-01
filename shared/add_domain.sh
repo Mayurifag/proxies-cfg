@@ -15,6 +15,6 @@ DOMAIN=$(format_domain "$DOMAIN")
 PROXY=$(select_proxy "${2:-${PROXIES_CFG_PROXY:-}}")
 
 uv run --quiet python shared/proxies_conf.py add-domain "$PROXY" "$DOMAIN" "$PROXIES_CONF"
-git_commit_and_push "chore(routing): add $DOMAIN to $PROXY"
+git_commit_and_push "chore(routing): add-domain"
 
 "$RESTART_HOOK"

@@ -12,6 +12,6 @@ DOMAIN=${1:-${PROXIES_CFG_DOMAIN:-}}
 DOMAIN=$(format_domain "$DOMAIN")
 
 uv run --quiet python shared/proxies_conf.py remove-domain "$DOMAIN" "$PROXIES_CONF"
-git_commit_and_push "chore(routing): remove $DOMAIN"
+git_commit_and_push "chore(routing): remove-domain"
 
 "$RESTART_HOOK"

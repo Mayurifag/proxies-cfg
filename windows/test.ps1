@@ -28,19 +28,12 @@ function Write-Result {
     }
 }
 
-function Reset-ConnectionPool {
-    foreach ($uri in $AllTestUrls) {
-        $null = [System.Net.ServicePointManager]::FindServicePoint($uri).CloseConnectionGroup('')
-    }
-}
-
 $taskBeforeTest = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction SilentlyContinue
 $restoreNeeded = $taskBeforeTest -and $taskBeforeTest.State -eq 'Running'
 try {
     Write-Host '=== Phase: teardown ===' -ForegroundColor Cyan
     & "$PSScriptRoot\teardown.ps1"
     if ($LASTEXITCODE -ne 0) { throw 'Proxy teardown failed.' }
-    Reset-ConnectionPool
 
     Write-Host '=== Verify: proxy down ===' -ForegroundColor Cyan
     $d = Test-Outbound $DirectTestUrl
@@ -61,7 +54,6 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Proxy restoration failed; run make setup.' }
     }
 }
-Reset-ConnectionPool
 
 $logStart = if (Test-Path $SingboxLog) { (Get-Content $SingboxLog | Measure-Object -Line).Lines } else { 0 }
 
@@ -117,7 +109,6 @@ if ($sshTestCmd -and $sshTestCmd.Value) {
 $config = Get-Content $SingboxConfig -Raw | ConvertFrom-Json -AsHashtable
 if ($ruIp -and ($config.route.rule_set | Where-Object { $_.tag -ceq 'geosite-ru-available-only-inside' })) {
     Write-Host '=== Verify: ru-available-only-inside routing ===' -ForegroundColor Cyan
-    $null = [System.Net.ServicePointManager]::FindServicePoint($RuInsideProbeUrl).CloseConnectionGroup('')
     $probeIp = $null
     try {
         $resp = & curl.exe -4 -fsS --max-time 15 $RuInsideProbeUrl
