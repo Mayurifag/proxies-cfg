@@ -519,6 +519,7 @@ try {
                 tempfile.TemporaryDirectory() as temporary,
             ):
                 root = Path(temporary)
+                (root / "shared").symlink_to(REPO / "shared")
                 marker = root / "proxy-down"
                 teardown = root / "teardown.sh"
                 teardown.write_text(f'touch "{marker}"\n')
@@ -529,7 +530,7 @@ try {
                 curl.chmod(0o700)
                 result = subprocess.run(
                     ["bash", "shared/test_core.sh"],
-                    cwd=REPO,
+                    cwd=root,
                     check=False,
                     capture_output=True,
                     text=True,
@@ -541,12 +542,13 @@ try {
                         "PROXY_WAS_RUNNING": was_running,
                     },
                 )
-                assert result.returncode == 7
+                assert result.returncode == 7, result.stderr
                 assert marker.exists() == (was_running == "0")
 
     def test_termination_restores_proxy_and_preserves_signal_exit_status(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            (root / "shared").symlink_to(REPO / "shared")
             down = root / "proxy-down"
             ready = root / "probe-started"
             teardown = root / "teardown.sh"
@@ -558,7 +560,7 @@ try {
             curl.chmod(0o700)
             with subprocess.Popen(
                 ["bash", "shared/test_core.sh"],
-                cwd=REPO,
+                cwd=root,
                 env={
                     **os.environ,
                     "PATH": str(root) + os.pathsep + os.environ["PATH"],
