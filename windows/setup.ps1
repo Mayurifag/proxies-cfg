@@ -15,8 +15,6 @@ param([switch]$Boot)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-Assert-Admin
-
 foreach ($d in $RuntimeDir, $SingboxDir, $RuleSetDir, $GeodataDir) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
 }
@@ -35,9 +33,12 @@ if ($Boot) {
 Write-Phase 'setup' 'Phase 1: ensure sing-box-extended binary'
 Install-Singbox
 
-Write-Phase 'setup' 'Phase 2: geodata + rule-sets'
-& "$PSScriptRoot\update_geodata.ps1"
-if ($LASTEXITCODE -ne 0) { Write-Error 'update_geodata.ps1 failed'; exit 1 }
+$mode = if ($env:PROXIES_CFG_MODE) { $env:PROXIES_CFG_MODE } else { Get-ProxyMode }
+if ($mode -eq 'normal') {
+    Write-Phase 'setup' 'Phase 2: geodata + rule-sets'
+    & "$PSScriptRoot\update_geodata.ps1"
+    if ($LASTEXITCODE -ne 0) { Write-Error 'update_geodata.ps1 failed'; exit 1 }
+}
 
 Write-Phase 'setup' 'Phase 3: build sing-box config from subscriptions'
 Build-SingboxConfig

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fetch a subscription URL, parse first proxy URI, emit sing-box outbound JSON.
+"""Fetch a subscription URL, select a proxy URI, emit sing-box outbound JSON.
 
-Base64-decode the body, parse the first proxy URI on a line, and emit a
+Base64-decode the body, parse a proxy URI on a line, and emit a
 sing-box-extended outbound or endpoint JSON dict.
 
 Supported schemes:
@@ -25,128 +25,52 @@ import urllib.parse
 import urllib.request
 
 
-def fetch_first_uri(sub_url: str) -> str:
+def _proxy_uris(body: str) -> list[str]:
+    uris = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if line and re.match(r"^[a-z][a-z0-9+.-]*://", line, re.IGNORECASE):
+            uris.append(line)
+    return uris
+
+
+def fetch_uris(sub_url: str) -> list[str]:
     req = urllib.request.Request(sub_url, headers={"User-Agent": "sing-box/1.13"})  # noqa: S310
     with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
         body = resp.read()
-    decoded = base64.b64decode(body).decode("utf-8", errors="strict")
-    for raw in decoded.splitlines():
-        line = raw.strip()
-        if line and re.match(r"^[a-z0-9]+://", line):
-            return line
+    decoded = body.decode("utf-8", errors="strict")
+    uris = _proxy_uris(decoded)
+    if not uris:
+        try:
+            decoded = base64.b64decode(body).decode("utf-8", errors="strict")
+        except UnicodeDecodeError, ValueError:
+            decoded = ""
+        uris = _proxy_uris(decoded)
+    if uris:
+        return uris
     msg = "no proxy URI found in subscription body"
     raise RuntimeError(msg)
 
 
-def _query_first(query: dict, key: str, default: str = "") -> str:
-    values = query.get(key, [])
-    return values[0] if values else default
-
-
-def parse_hysteria2(uri: str, tag: str) -> dict:
-    parsed = urllib.parse.urlparse(uri)
-    query = urllib.parse.parse_qs(parsed.query)
-    password = urllib.parse.unquote(parsed.username or "")
-    host = parsed.hostname or ""
-    port = parsed.port or 443
-    sni = _query_first(query, "sni", host)
-    alpn = _query_first(query, "alpn", "h3")
-
-    out = {
-        "type": "hysteria2",
-        "tag": tag,
-        "server": host,
-        "server_port": port,
-        "password": password,
-        "tls": {
-            "enabled": True,
-            "server_name": sni,
-            "alpn": alpn.split(","),
-        },
-    }
-
-    obfs_type = _query_first(query, "obfs")
-    if obfs_type:
-        out["obfs"] = {
-            "type": obfs_type,
-            "password": _query_first(query, "obfs-password"),
-        }
-
-    ech = _query_first(query, "ech")
-    if ech:
-        out["tls"]["ech"] = {
-            "enabled": True,
-            "config": [_ech_to_pem(ech)],
-        }
-    # fp/utls intentionally skipped for hysteria2: sing-box rejects uTLS over QUIC.
-    # fm intentionally skipped: duplicates `obfs` data.
-    return out
-
-
-def parse_vless(uri: str, tag: str) -> dict:
-    parsed = urllib.parse.urlparse(uri)
-    query = urllib.parse.parse_qs(parsed.query)
-    uuid = parsed.username or ""
-    host = parsed.hostname or ""
-    port = parsed.port or 443
-    sni = _query_first(query, "sni", host)
-    security = _query_first(query, "security")
-    transport_type = _query_first(query, "type")
-    fp = _query_first(query, "fp")
-
-    tls = {
-        "enabled": bool(security in ("tls", "reality")),
-        "server_name": sni,
-    }
-    alpn = _query_first(query, "alpn")
-    if alpn:
-        tls["alpn"] = alpn.split(",")
-    elif transport_type == "xhttp":
-        tls["alpn"] = ["h2"]
-    if fp:
-        tls["utls"] = {"enabled": True, "fingerprint": fp}
-    if security == "reality":
-        tls["reality"] = {
-            "enabled": True,
-            "public_key": _query_first(query, "pbk"),
-            "short_id": _query_first(query, "sid"),
-        }
-    ech = _query_first(query, "ech")
-    if ech:
-        tls["ech"] = {"enabled": True, "config": [_ech_to_pem(ech)]}
-
-    out = {
-        "type": "vless",
-        "tag": tag,
-        "server": host,
-        "server_port": port,
-        "uuid": uuid,
-    }
-    if tls["enabled"]:
-        out["tls"] = tls
-
-    if transport_type == "xhttp":
-        host_hdr = _query_first(query, "host") or sni
-        out["transport"] = {
+def _vless_transport(query: dict, sni: str) -> dict | None:
+    host = query.get("host", sni)
+    if query.get("type") == "xhttp":
+        return {
             "type": "xhttp",
-            "path": _query_first(query, "path", "/"),
-            "host": host_hdr,
-            "mode": _query_first(query, "mode", "auto"),
+            "path": query.get("path", "/"),
+            "host": host,
+            "mode": query.get("mode", "auto"),
             "x_padding_bytes": "100-1000",
         }
-    elif transport_type == "ws":
-        out["transport"] = {
+    if query.get("type") == "ws":
+        return {
             "type": "ws",
-            "path": _query_first(query, "path", "/"),
-            "headers": {"Host": _query_first(query, "host", sni)},
+            "path": query.get("path", "/"),
+            "headers": {"Host": host},
         }
-    elif transport_type == "grpc":
-        out["transport"] = {
-            "type": "grpc",
-            "service_name": _query_first(query, "serviceName"),
-        }
-    # spx (Reality spiderX): no schema in sing-box-extended, skipped.
-    return out
+    if query.get("type") == "grpc":
+        return {"type": "grpc", "service_name": query.get("serviceName", "")}
+    return None
 
 
 def _ech_to_pem(ech_param: str) -> str:
@@ -160,23 +84,86 @@ def _ech_to_pem(ech_param: str) -> str:
     )
 
 
-PARSERS = {
-    "hysteria2": parse_hysteria2,
-    "vless": parse_vless,
-}
-
-
 def parse_uri(uri: str, tag: str) -> dict:
     scheme = uri.split("://", 1)[0].lower()
-    parser = PARSERS.get(scheme)
-    if parser is None:
+    if scheme not in {"hysteria2", "vless"}:
         msg = "unsupported proxy URI scheme"
         raise RuntimeError(msg)
-    return parser(uri, tag)
+    parsed = urllib.parse.urlparse(uri)
+    query = {k: vs[0] for k, vs in urllib.parse.parse_qs(parsed.query).items()}
+    host = parsed.hostname or ""
+    out = {
+        "type": scheme,
+        "tag": tag,
+        "server": host,
+        "server_port": parsed.port or 443,
+    }
+    sni = query.get("sni", host)
+    tls = {"enabled": True, "server_name": sni}
+    if ech := query.get("ech"):
+        tls["ech"] = {"enabled": True, "config": [_ech_to_pem(ech)]}
+    if scheme == "hysteria2":
+        out["password"] = urllib.parse.unquote(parsed.username or "")
+        out["tls"] = tls
+        tls["alpn"] = query.get("alpn", "h3").split(",")
+        if obfs := query.get("obfs"):
+            out["obfs"] = {"type": obfs, "password": query.get("obfs-password", "")}
+        return out
+    out["uuid"] = parsed.username or ""
+    if transport := _vless_transport(query, sni):
+        out["transport"] = transport
+    if query.get("security") in {"tls", "reality"}:
+        out["tls"] = tls
+        if alpn := query.get("alpn", "h2" if query.get("type") == "xhttp" else ""):
+            tls["alpn"] = alpn.split(",")
+        if fp := query.get("fp"):
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        if query["security"] == "reality":
+            tls["reality"] = {
+                "enabled": True,
+                "public_key": query.get("pbk", ""),
+                "short_id": query.get("sid", ""),
+                "support_x25519mlkem768": True,
+            }
+    return out
 
 
-def fetch_outbound(sub_url: str, tag: str) -> dict:
-    return parse_uri(fetch_first_uri(sub_url), tag)
+def travel_tcp(uris: list[str], tag: str) -> dict:
+    for uri in uris:
+        if uri.lower().startswith("vless://"):
+            outbound = parse_uri(uri, tag)
+            if (
+                outbound["server"]
+                and outbound.get("tls", {}).get("reality")
+                and outbound.get("transport", {}).get("type") == "xhttp"
+            ):
+                return outbound
+    msg = "travel-tcp requires VLESS Reality + XHTTP"
+    raise SystemExit(msg)
+
+
+def select_outbound(
+    uris: list[str],
+    tag: str,
+    protocol: str | None = None,
+    server: str | None = None,
+) -> dict:
+    if protocol is None:
+        return parse_uri(uris[0], tag)
+    expected_server = server.rstrip(".").lower() if server else None
+    for uri in uris:
+        if uri.split("://", 1)[0].lower() != protocol:
+            continue
+        if expected_server is None or (
+            (urllib.parse.urlsplit(uri).hostname or "").rstrip(".").lower()
+            == expected_server
+        ):
+            return parse_uri(uri, tag)
+    if expected_server is not None:
+        msg = "travel-udp endpoint does not match travel-tcp endpoint"
+        raise SystemExit(msg)
+    msg = "requested proxy protocol not found in subscription"
+    raise RuntimeError(msg)
 
 
 def main() -> int:
@@ -184,7 +171,7 @@ def main() -> int:
         print(__doc__, file=sys.stderr)
         return 2
     sub_url, tag = sys.argv[1], sys.argv[2]
-    print(json.dumps(fetch_outbound(sub_url, tag), indent=2))
+    print(json.dumps(parse_uri(fetch_uris(sub_url)[0], tag), indent=2))
     return 0
 
 

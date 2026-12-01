@@ -28,7 +28,6 @@ try {
     if (Test-NeedsUpdate $Archive) {
         try {
             Write-Phase 'geodata' 'downloading sing-box rule sets'
-            if (-not (Test-GithubAuth)) { throw 'Authenticated gh unavailable.' }
             $tag = Get-GithubLatestTag -Repo $GeodataRepo
             if (-not $tag) { throw 'Could not resolve the geodata release.' }
             Invoke-GithubReleaseDownload -Repo $GeodataRepo -Tag $tag -Asset 'sing-box.zip' -Destination $Temporary

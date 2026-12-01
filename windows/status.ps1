@@ -2,6 +2,8 @@
 #Requires -PSEdition Core
 . "$PSScriptRoot\common.ps1"
 
+Write-Host "Mode: $(Get-ProxyMode)"
+
 $tasks   = Get-ScheduledTask -TaskName $TaskNameSingbox, $TaskNameGeodata -ErrorAction SilentlyContinue
 $procs   = Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue
 $adapter = Get-NetAdapter -Name $TunAdapterName -ErrorAction SilentlyContinue

@@ -49,12 +49,11 @@ function Assert-Unlocked {
     }
 }
 
-function Assert-Admin {
-    $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        Write-Error 'Run as Administrator.'
-        exit 1
-    }
+function Get-ProxyMode {
+    if (-not (Test-Path -LiteralPath $SingboxConfig)) { return 'normal' }
+    $mode = & jq -er -f (Join-Path $RepoRoot 'shared/config_mode.jq') $SingboxConfig
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot determine installed proxy mode.' }
+    return $mode
 }
 
 function Write-Phase {
@@ -78,12 +77,10 @@ function Invoke-Python {
     return $output
 }
 
-function Invoke-GhToFile {
-    param([string[]]$Arguments, [string]$Destination, [int]$TimeoutMilliseconds = -1, [switch]$AllowEmpty)
-    $gh = Get-Command gh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $gh) { return $false }
+function Invoke-Gh {
+    param([string[]]$Arguments, [int]$TimeoutMilliseconds = 5000)
     $info = [System.Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $gh.Source
+    $info.FileName = (Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
@@ -93,61 +90,36 @@ function Invoke-GhToFile {
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = $info
-    $stream = $null
     try {
-        $stream = [System.IO.File]::Open($Destination, [System.IO.FileMode]::Create)
-        if (-not $process.Start()) { return $false }
-        $discard = $process.StandardError.ReadToEndAsync()
-        if ($TimeoutMilliseconds -ge 0) {
-            $copy = $process.StandardOutput.BaseStream.CopyToAsync($stream)
-            if (-not $process.WaitForExit($TimeoutMilliseconds)) {
-                $process.Kill($true)
-                $process.WaitForExit()
-                [void]$copy.GetAwaiter().GetResult()
-                [void]$discard.GetAwaiter().GetResult()
-                return $false
-            }
-            [void]$copy.GetAwaiter().GetResult()
-        } else {
-            $process.StandardOutput.BaseStream.CopyTo($stream)
+        [void]$process.Start()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+            $process.Kill($true)
             $process.WaitForExit()
+            throw 'gh timed out'
         }
-        [void]$discard.GetAwaiter().GetResult()
-        $stream.Flush()
-        return $process.ExitCode -eq 0 -and ($AllowEmpty -or $stream.Length -gt 0)
-    } catch {
-        return $false
-    } finally {
-        if ($stream) { $stream.Dispose() }
-        $process.Dispose()
-    }
-}
-
-function Test-GithubAuth {
-    $temporary = [System.IO.Path]::GetTempFileName()
-    try {
-        return (Invoke-GhToFile -Arguments @('auth', 'status', '--active', '--hostname', 'github.com') -Destination $temporary -TimeoutMilliseconds 5000 -AllowEmpty)
-    } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+        [void]$errors.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { throw "gh failed (exit $($process.ExitCode))" }
+        return $output.GetAwaiter().GetResult().Trim()
+    } finally { $process.Dispose() }
 }
 
 function Get-GithubLatestTag {
     param([string]$Repo)
-    $temporary = [System.IO.Path]::GetTempFileName()
     try {
-        if (Invoke-GhToFile -Arguments @('api', '--hostname', 'github.com', "repos/$Repo/releases/latest", '--jq', '.tag_name') -Destination $temporary -TimeoutMilliseconds 5000) {
-            $tag = (Get-Content -LiteralPath $temporary -Raw).Trim()
-            if ($tag -cmatch '^v?[0-9][0-9A-Za-z._+-]*$') { return $tag }
-        }
-    } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
-
+        $null = Invoke-Gh @('auth', 'status', '--active', '--hostname', 'github.com')
+        $tag = Invoke-Gh @('api', '--hostname', 'github.com', "repos/$Repo/releases/latest", '--jq', '.tag_name')
+        if ($tag -cmatch '^v?[0-9][0-9A-Za-z._+-]*$') { return $tag }
+    } catch { Write-Verbose $_ }
     Write-Phase 'github' 'authenticated gh release lookup failed'
     return $null
 }
 
 function Invoke-GithubReleaseDownload {
     param([string]$Repo, [string]$Tag, [string]$Asset, [string]$Destination)
-    if (Invoke-GhToFile -Arguments @('release', 'download', $Tag, '--repo', "github.com/$Repo", '--pattern', $Asset, '--output', '-') -Destination $Destination) { return }
-    throw "authenticated gh failed downloading $Asset"
+    $null = Invoke-Gh @('release', 'download', $Tag, '--repo', "github.com/$Repo", '--pattern', $Asset, '--output', $Destination) -TimeoutMilliseconds -1
+    if (-not (Get-Item -LiteralPath $Destination -ErrorAction Stop).Length) { throw "Empty release asset: $Asset" }
 }
 
 function Install-Singbox {
@@ -157,7 +129,7 @@ function Install-Singbox {
     $sentinel = Join-Path $SingboxDir '.version'
     $current  = if (Test-Path $sentinel) { (Get-Content $sentinel -Raw).Trim() } else { '' }
 
-    $tag = if (Test-GithubAuth) { Get-GithubLatestTag -Repo $SingboxRepo }
+    $tag = Get-GithubLatestTag -Repo $SingboxRepo
 
     if (-not $tag) {
         if (Test-Path -LiteralPath $SingboxExe -PathType Leaf) {
@@ -231,40 +203,31 @@ function Restart-Proxy {
     Start-ScheduledTask -TaskName $TaskNameSingbox
 }
 
-function Format-Domain {
-    param([string]$Domain)
-    if ($Domain -match '^domain:') { $Domain = $Domain -replace '^domain:', '' }
-    $Domain = $Domain -replace '^https?://', ''
-    $Domain = ($Domain -split '/')[0]
-    return $Domain
-}
-
-function Select-RoutingProxy {
-    param([string]$Proxy)
-    $interactive = [string]::IsNullOrWhiteSpace($Proxy)
-    # The editor validates exact tag names in the same pass that applies the edit.
-    if (-not $interactive -and $Proxy -notmatch '^[0-9]+$') { return $Proxy }
-
-    $tags = @(Invoke-Python -Arguments @((Join-Path $RepoRoot 'shared\proxies_conf.py'), 'tags', $ProxiesConf))
-    if ($tags.Count -eq 0) { throw 'No proxy tags found' }
-    if ($interactive) {
-        Write-Host 'Available proxy tags:'
-        for ($i = 0; $i -lt $tags.Count; $i++) { Write-Host "  $($i+1)) $($tags[$i])" }
-    } elseif ($tags -ccontains $Proxy) {
-        return $Proxy
+function Edit-Route {
+    param([string]$Operation, [string]$Value, [string]$Proxy)
+    if (-not (Test-Path $ProxiesConf)) { throw "$ProxiesConf not found" }
+    Invoke-GitPullIfClean
+    $geosite = $Operation -eq 'add-geosite'
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        $Value = if ($geosite) { Read-Host 'Enter geosite (e.g. booking)' } else { Read-Host 'Enter domain (e.g. example.com)' }
     }
-    do {
-        if ($interactive) {
-            $Proxy = Read-Host "Select proxy by number (1-$($tags.Count))"
-            if ($null -eq $Proxy) { throw 'No proxy selected' }
+    if (-not $geosite) { $Value = ($Value -replace '^domain:', '' -replace '^https?://', '' -split '/')[0] }
+    $editor = Join-Path $RepoRoot 'shared/proxies_conf.py'
+    $edit = @($editor, $Operation)
+    if ($Operation -ne 'remove-domain') {
+        if ([string]::IsNullOrWhiteSpace($Proxy)) {
+            $Proxy = Invoke-Python @($editor, 'select-tag', $ProxiesConf)
+        } elseif ($Proxy -match '^[0-9]+$') {
+            $Proxy = Invoke-Python @($editor, 'select-tag', $ProxiesConf, $Proxy)
         }
-        $number = $Proxy.TrimStart('0')
-        for ($i = 0; $i -lt $tags.Count; $i++) {
-            if ($number -ceq [string]($i + 1)) { return $tags[$i] }
+        $edit += $Proxy
+        if ($geosite) {
+            Invoke-Python @((Join-Path $RepoRoot 'shared/extract_rule_sets.py'), (Join-Path $GeodataDir 'sing-box.zip'), $RuleSetDir, $ProxiesConf, "--geosite=$Value")
         }
-        if ($interactive) { Write-Host 'Invalid selection.' }
-    } while ($interactive)
-    throw "Invalid proxy: $Proxy. Valid: $($tags -join ', ')"
+    }
+    Invoke-Python ($edit + @($Value, $ProxiesConf))
+    Invoke-GitCommitAndPush "chore(routing): $Operation"
+    Restart-Proxy
 }
 
 function Invoke-GitPullIfClean {

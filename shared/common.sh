@@ -5,6 +5,14 @@ PROXIES_CONF=proxies.conf
 SECRETS_FILE=secrets.json
 export PROXIES_CONF SECRETS_FILE
 
+resolve_proxy_mode() {
+	if [[ -f "$SINGBOX_CONFIG" ]]; then
+		jq -er -f shared/config_mode.jq "$SINGBOX_CONFIG"
+	else
+		echo normal
+	fi
+}
+
 ensure_unlocked() {
 	local f
 	for f in "$SECRETS_FILE" "$PROXIES_CONF"; do
@@ -37,45 +45,6 @@ format_domain() {
 	echo "${d%%/*}"
 }
 
-select_proxy() {
-	local input="$1" output tag i number interactive=
-	# The editor validates exact tag names in the same pass that applies the edit.
-	if [[ -n "$input" && ! "$input" =~ ^[0-9]+$ ]]; then
-		printf '%s\n' "$input"
-		return 0
-	fi
-	local -a tags=()
-	output=$(uv run --quiet python shared/proxies_conf.py tags "$PROXIES_CONF") || return "$?"
-	if [[ -z "$output" ]]; then
-		echo "Error: no proxy tags in $PROXIES_CONF." >&2
-		return 1
-	fi
-	while IFS= read -r tag; do tags+=("$tag"); done <<<"$output"
-
-	if [[ -z "$input" ]]; then
-		interactive=1
-		echo 'Available proxy tags:' >&2
-		for i in "${!tags[@]}"; do printf '%s) %s\n' "$((i + 1))" "${tags[i]}" >&2; done
-	fi
-	while true; do
-		if [[ -n "$interactive" ]]; then
-			read -rp "Select proxy by number (1-${#tags[@]}): " input || return 1
-		fi
-		for i in "${!tags[@]}"; do
-			number=$((i + 1))
-			if [[ "$input" =~ ^0*$number$ || (-z "$interactive" && "$input" == "${tags[i]}") ]]; then
-				printf '%s\n' "${tags[i]}"
-				return 0
-			fi
-		done
-		if [[ -z "$interactive" ]]; then
-			echo "Error: invalid proxy: $input" >&2
-			return 1
-		fi
-		echo 'Invalid selection.' >&2
-	done
-}
-
 read_secret() {
 	local key="$1"
 	[[ -f "$SECRETS_FILE" ]] || {
@@ -95,7 +64,7 @@ assert_root() {
 		echo "[$OS_TAG] re-exec under sudo (using $SUDO_KEY from $SECRETS_FILE)" >&2
 		local pw script="$PWD/$OS_TAG/${0##*/}"
 		pw=$(read_secret "$SUDO_KEY") || exit "$?"
-		printf '%s\n' "$pw" | sudo -S -k -p '' env "PATH=$PATH" bash "$script" "$@"
+		printf '%s\n' "$pw" | sudo -S -k -p '' env "PATH=$PATH" "PROXIES_CFG_MODE=${PROXIES_CFG_MODE:-}" bash "$script" "$@"
 		exit $?
 	fi
 }

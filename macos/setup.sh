@@ -25,26 +25,7 @@ Path(dst).write_text(
 PY
 }
 
-mkdir -p "$RUNTIME_DIR" "$SINGBOX_DIR" "$RULE_SET_DIR" "$GEODATA_DIR"
-
-case "$(uname -m)" in
-arm64) SINGBOX_ARCH=darwin-arm64 ;;
-x86_64) SINGBOX_ARCH=darwin-amd64 ;;
-*)
-	echo "Unsupported arch: $(uname -m)" >&2
-	exit 1
-	;;
-esac
-export SINGBOX_ARCH SINGBOX_BIN RUNTIME_DIR
-
-phase "arch=$SINGBOX_ARCH"
-bash shared/install_singbox.sh
-
-phase 'geodata + rule-sets'
-bash macos/update_geodata.sh
-
-phase 'build sing-box config from subscription'
-generate_singbox_config
+prepare_runtime
 
 phase 'install LaunchDaemons'
 REPO_ROOT_ABS="$(pwd)"

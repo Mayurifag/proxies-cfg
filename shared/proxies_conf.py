@@ -121,6 +121,28 @@ def all_of_kind(data: dict, kind: str) -> list[str]:
     return sorted(out)
 
 
+def select_tag(path: str, choice: str) -> str:
+    tags = list(load(path))
+    if not tags:
+        sys.exit("No proxy tags found")
+    if choice in tags:
+        return choice
+    interactive = not choice
+    if interactive:
+        for number, tag in enumerate(tags, 1):
+            print(f"{number}) {tag}", file=sys.stderr)
+    while True:
+        if interactive:
+            print(f"Select proxy by number (1-{len(tags)}): ", end="", file=sys.stderr)
+            choice = input()
+        for number, tag in enumerate(tags, 1):
+            if choice.lstrip("0") == str(number):
+                return tag
+        if not interactive:
+            sys.exit("Invalid proxy selection")
+        print("Invalid selection.", file=sys.stderr)
+
+
 def _add_value(path: str, tag: str, kind: str, value: str) -> int:
     data = load(path)
     if tag not in data:
@@ -167,6 +189,9 @@ def _remove_domain(path: str, domain: str) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) in (3, 4) and argv[1] == "select-tag":
+        print(select_tag(argv[2], argv[3] if len(argv) == 4 else ""))
+        return 0
     if len(argv) == 3 and argv[1] == "tags":
         for t in load(argv[2]):
             print(t)
@@ -184,5 +209,7 @@ def main(argv: list[str]) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv))
+    except EOFError:
+        sys.exit("No proxy selected")
     except ValueError as exc:
         sys.exit(str(exc))

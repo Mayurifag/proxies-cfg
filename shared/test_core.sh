@@ -3,7 +3,7 @@
 # export: SETUP, TEARDOWN. Optional: CURL_HTTP3, DNS_CHECK_CMD.
 set -euo pipefail
 
-source shared/constants.sh
+source shared/runtime.sh
 
 CURL_HTTP3="${CURL_HTTP3:-curl}"
 DNS_CHECK_CMD="${DNS_CHECK_CMD:-dig +short checkip.amazonaws.com A | head -1}"
@@ -21,13 +21,15 @@ assert_ne() { [[ "$2" != "$4" ]] || {
 	exit 1
 }; }
 
+original_mode=$(resolve_proxy_mode)
+mode=${PROXIES_CFG_MODE:-$original_mode}
 restore_needed=${PROXY_WAS_RUNNING:-0}
 restore_proxy() {
 	local status=$?
 	trap - EXIT INT TERM
 	if ((restore_needed)); then
 		echo 'Restoring the previously running proxy after interrupted or failed test setup.' >&2
-		if ! bash "$SETUP"; then
+		if ! PROXIES_CFG_MODE=$original_mode bash "$SETUP"; then
 			echo 'FAIL: proxy restoration failed; run make setup.' >&2
 			((status != 0)) || status=1
 		fi
@@ -63,24 +65,35 @@ uv run --quiet python shared/proxies_conf.py tags proxies.conf >/dev/null || {
 
 echo '=== Setup ==='
 bash "$SETUP"
+[[ "$(resolve_proxy_mode)" == "$mode" ]] || {
+	echo "FAIL: setup did not restore $mode mode" >&2
+	exit 1
+}
 restore_needed=0
 [[ ! -f "${SINGBOX_LOG:-}" ]] || log_start=$(wc -c <"$SINGBOX_LOG")
 
-echo '=== Verify: outbounds distinct ==='
+down_ip=$DIRECT
+echo "=== Verify: $mode exit addresses ==="
 DIRECT=$(check_ip "$DIRECT_TEST_URL")
 IT=$(check_ip "$PROXY_IT_TEST_URL")
 RU=$(check_ip "$PROXY_RU_TEST_URL")
 assert_nonempty 'direct (checkip.amazonaws.com)' "$DIRECT"
 assert_nonempty 'proxy_it (api.ipify.org)' "$IT"
 assert_nonempty 'proxy_ru (ident.me)' "$RU"
-assert_ne 'direct' "$DIRECT" 'proxy_it' "$IT"
-assert_ne 'direct' "$DIRECT" 'proxy_ru' "$RU"
-assert_ne 'proxy_it' "$IT" 'proxy_ru' "$RU"
-
-SINGBOX_CONFIG=${SINGBOX_CONFIG:-$OS_TAG/runtime/config.json}
+if [[ "$mode" == normal ]]; then
+	assert_ne 'direct' "$DIRECT" 'proxy_it' "$IT"
+	assert_ne 'direct' "$DIRECT" 'proxy_ru' "$RU"
+	assert_ne 'proxy_it' "$IT" 'proxy_ru' "$RU"
+else
+	assert_ne 'proxy down' "$down_ip" 'travel' "$IT"
+	[[ "$DIRECT" == "$IT" && "$RU" == "$IT" ]] || {
+		echo 'FAIL: travel exit addresses differ' >&2
+		exit 1
+	}
+fi
 
 SSH_TEST_CMD=$(jq -er '.ssh_test_command // empty' "$SECRETS_FILE" 2>/dev/null || true)
-if [[ -n "$SSH_TEST_CMD" ]]; then
+if [[ "$mode" == normal && -n "$SSH_TEST_CMD" ]]; then
 	echo '=== Verify: SSH to deploy host (direct routing) ==='
 	if timeout 10 $SSH_TEST_CMD -o BatchMode=yes -o ConnectTimeout=5 true; then
 		echo "  $SSH_TEST_CMD ok"

@@ -42,8 +42,8 @@ class LifecycleTest(unittest.TestCase):
             original = "[direct.geosites]\nexisting\n"
             routing.write_text(original)
             script = (
-                'source "$1"; restart() { touch restarted; }; RESTART_HOOK=restart; '
-                'source "$2" "GEOSITE:Booking" direct'
+                'source "$1"; restart_proxy() { touch restarted; }; '
+                'source "$2" add-geosite "GEOSITE:Booking" direct'
             )
             env.update(
                 PATH=env["PATH"] + os.pathsep + os.defpath,
@@ -62,7 +62,7 @@ class LifecycleTest(unittest.TestCase):
                         script,
                         "check",
                         str(REPO / "shared/common.sh"),
-                        str(REPO / "shared/add_geosite.sh"),
+                        str(REPO / "shared/edit_route.sh"),
                     ],
                     cwd=root,
                     env=env,
@@ -167,10 +167,11 @@ case "$1:$GH_MODE" in
 esac
 case "$1" in
     release)
-        case " $* " in
-            *" download v1.2.3 "*" --output - "*) printf '\\000\\377gh' ;;
-            *) exit 90 ;;
-        esac ;;
+        [ "$2" = download ] && [ "$3" = v1.2.3 ] || exit 90
+        while [ "$#" -gt 1 ] && [ "$1" != --output ]; do shift; done
+        [ "$1" = --output ] || exit 90
+        if [ "$2" != - ]; then exec > "$2"; fi
+        printf '\\000\\377gh' ;;
     api) printf 'v1.2.3\\n' ;;
     *) exit 90 ;;
 esac
@@ -387,7 +388,6 @@ $env:GH_PROMPT_DISABLED = 'previous'
 $env:GH_NO_UPDATE_NOTIFIER = 'previous'
 $destination = Join-Path $env:PROXY_TEST_ROOT 'output data.bin'
 try {
-    if (-not (Test-GithubAuth)) { throw 'auth failed' }
     $tag = Get-GithubLatestTag -Repo 'owner/repo'
     if (-not $tag) { throw 'lookup failed' }
     Invoke-GithubReleaseDownload -Repo 'owner/repo' -Tag $tag `

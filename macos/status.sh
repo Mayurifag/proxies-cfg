@@ -4,10 +4,14 @@ cd "$(dirname "$0")/.."
 source macos/common.sh
 assert_root "$@"
 
+echo "=== mode ==="
+resolve_proxy_mode
+echo
+
 for label in "${LABELS[@]}"; do
-    echo "=== $label ==="
-    launchctl print "system/$label" 2>/dev/null | grep -E '^\s+(state|pid|last exit code)' || echo '  not loaded'
-    echo
+	echo "=== $label ==="
+	launchctl print "system/$label" 2>/dev/null | grep -E '^\s+(state|pid|last exit code)' || echo '  not loaded'
+	echo
 done
 
 echo "=== processes ==="

@@ -9,7 +9,6 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-Assert-Admin
 Write-Phase 'teardown' 'Phase 1: stop and remove Scheduled Tasks'
 $tasksToRemove = @($TaskNameGeodata, $TaskNameSingbox)
 foreach ($name in $tasksToRemove) {

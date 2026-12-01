@@ -8,8 +8,8 @@ transport), driven entirely from subscription URLs.
 - Starts at boot on Linux and macOS, and at logon on Windows.
 - Linux and macOS setup save the current `PATH` for scheduled geodata updates. Rerun `make setup` if an upgrade moves a
   tool such as `uv` to a new path.
-- Two proxy routes + direct: Russian-only sites via one, blocked sites via another, everything else direct. The `direct`
-  routing tag also catches VPS panel domains (suffix match) so the proxy server itself is never tunneled.
+- Normal mode has two proxy routes plus direct: Russian-only sites via one, blocked sites via another, and everything
+  else direct. The `direct` routing tag also catches VPS panel domains so the proxy server itself is never tunneled.
 - Proxy outbounds come from **subscription URLs** or inline URIs. Subscriptions are re-fetched on every `setup`.
 - runetfreedom geoip + geosite binary rule sets, refreshed daily and cached locally.
 - Supports Hysteria2 and VLESS, including xhttp and Reality.
@@ -20,10 +20,12 @@ transport), driven entirely from subscription URLs.
 
 ## Subscription format
 
-Each outbound's `sub_url` returns base64-encoded text, with one proxy URI per line. Only the first URI is used. For
-static configs, you can set an inline `uri` instead.
+Each outbound's `sub_url` returns base64-encoded text, with one proxy URI per line. Normal mode selects VLESS for
+`proxy_it`. Travel modes select the exact protocol documented below. There is no protocol fallback. Other outbounds use
+their first URI. For static configs, you can set an inline `uri` instead.
 
-Supported schemes: `hysteria2://` and `vless://`. Both `ws`/`grpc` transports recognised; `xhttp` requires the
+Supported schemes: `hysteria2://` and `vless://`. Both `ws`/`grpc` transports are recognized; `xhttp`
+requires the
 `sing-box-extended` fork which is used in this repo.
 
 ### Dropped URI fields
@@ -73,7 +75,10 @@ Restore: `sudo cp /etc/pam.d/sudo_local.bak.proxiescfg /etc/pam.d/sudo_local`.
 
 | Command                | Description                                 |
 | ---------------------- | ------------------------------------------- |
-| `make setup`           | install + start proxy                       |
+| `make setup`           | install + start normal mode                 |
+| `make normal`          | selective routing                           |
+| `make travel-tcp`      | full tunnel over VLESS Reality + XHTTP      |
+| `make travel-udp`      | full tunnel over Hysteria2                  |
 | `make teardown`        | stop + remove proxy                         |
 | `make restart`         | teardown + setup                            |
 | `make test`            | ci checks + full integration cycle          |
@@ -92,6 +97,23 @@ Restore: `sudo cp /etc/pam.d/sudo_local.bak.proxiescfg /etc/pam.d/sudo_local`.
 
 `make teardown` stops the proxy, removes its system integration, and flushes cached DNS answers. It leaves Wi-Fi, VPN,
 and custom DNS settings alone.
+
+## Modes
+
+`normal` preserves the selective rules from `proxies.conf`. It uses the VLESS entry from the Italy subscription for
+`proxy_it`. It does not fail over to Hysteria2.
+
+`travel-tcp` sends IPv4, IPv6, DNS, TCP, UDP, and BitTorrent through the Italy VLESS Reality + XHTTP entry.
+`travel-udp` sends the same traffic through the Italy Hysteria2 entry. It selects only a Hysteria2 entry whose server
+matches the `travel-tcp` server and stops if none matches. VLESS entries are not selected by this mode. Travel configs
+contain one proxy outbound and keep only subscription or proxy endpoint bypasses that prevent routing loops. Rules for
+direct domains, LAN names, geosites, other proxies, and direct BitTorrent do not apply.
+
+The selected mode is stored under the platform runtime directory. `make restart` and routing edits preserve it.
+`make setup` explicitly returns to `normal`.
+
+Travel modes have no automatic failover and do not install an operating-system firewall kill switch. Complete any
+captive-portal login in `normal` mode or while the proxy is down. Then run `make travel-tcp` or `make travel-udp`.
 
 ## Domains
 
@@ -148,6 +170,9 @@ subscriptions.
 export PROXIES_CFG="$HOME/Code/proxies-cfg"
 alias proxy-cd='cd "$PROXIES_CFG"'
 alias proxy-setup='make -C "$PROXIES_CFG" setup'
+alias proxy-normal='make -C "$PROXIES_CFG" normal'
+alias proxy-travel-tcp='make -C "$PROXIES_CFG" travel-tcp'
+alias proxy-travel-udp='make -C "$PROXIES_CFG" travel-udp'
 alias proxy-teardown='make -C "$PROXIES_CFG" teardown'
 alias proxy-restart='make -C "$PROXIES_CFG" restart'
 alias proxy-test='make -C "$PROXIES_CFG" test'
@@ -166,6 +191,9 @@ PowerShell ($PROFILE):
 $ProxiesCfg = "$HOME\Code\proxies-cfg"
 function proxy-cd        { Set-Location $ProxiesCfg }
 function proxy-setup     { make -C $ProxiesCfg setup }
+function proxy-normal    { make -C $ProxiesCfg normal }
+function proxy-travel-tcp { make -C $ProxiesCfg travel-tcp }
+function proxy-travel-udp { make -C $ProxiesCfg travel-udp }
 function proxy-teardown  { make -C $ProxiesCfg teardown }
 function proxy-restart   { make -C $ProxiesCfg restart }
 function proxy-test      { make -C $ProxiesCfg test }
@@ -217,8 +245,8 @@ git push
 
 ## Notes
 
-- BitTorrent peer traffic is routed direct by `[direct.protocols]`; tracker domains are not exempted and still follow
-  normal proxy rules.
+- In `normal`, BitTorrent peer traffic is routed direct by `[direct.protocols]`; tracker domains still follow normal
+  domain rules. Travel modes route both peer and tracker traffic through the selected Italy outbound.
 - `twitch.tv` needs proxy for country restriction; CDN stays direct.
 - `api.ipify.org` / `ident.me` are test-only domains for verifying routing.
 - Subscription panels rate-limit. One fetch per `setup` is fine; rapid successive fetches return 403 for ~30s.

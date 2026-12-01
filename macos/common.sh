@@ -1,23 +1,13 @@
 #!/bin/bash
 # macOS-specific helpers. Sourced after caller cd's to repo root.
 
-source shared/common.sh
-source shared/constants.sh
-
-RUNTIME_DIR=macos/runtime
-SINGBOX_DIR="$RUNTIME_DIR/bin"
-SINGBOX_BIN="$SINGBOX_DIR/sing-box"
-SINGBOX_CONFIG="$RUNTIME_DIR/config.json"
-RULE_SET_DIR="$RUNTIME_DIR/rule-sets"
-GEODATA_DIR="$RUNTIME_DIR/geodata"
-SINGBOX_LOG="$RUNTIME_DIR/singbox.log"
-GENERATE_CONFIG="macos/generate_config.sh"
+source shared/runtime.sh
 
 LAUNCH_DAEMON_DIR=/Library/LaunchDaemons
 RESOLVER_DIR=/etc/resolver
 LABELS=(com.proxies-cfg.singbox com.proxies-cfg.geodata)
 
-export RULE_SET_DIR GEODATA_DIR SINGBOX_LOG
+restart_service=(launchctl kickstart -k system/com.proxies-cfg.singbox)
 
 find_proxy_utun() {
 	ifconfig | awk -v ip="$TUN_INET" '
@@ -51,13 +41,4 @@ ensure_curl_http3() {
 	fi
 	echo "Error: no curl with HTTP/3 support found." >&2
 	return 1
-}
-
-restart_proxy() {
-	if [[ $EUID -ne 0 ]]; then
-		elevate_and_run restart_proxy
-		return $?
-	fi
-	generate_singbox_config || return "$?"
-	launchctl kickstart -k system/com.proxies-cfg.singbox
 }

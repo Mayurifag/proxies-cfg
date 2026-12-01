@@ -12,8 +12,6 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-Assert-Admin
-
 $script:pass = 0
 $script:fail = 0
 
@@ -28,6 +26,8 @@ function Write-Result {
     }
 }
 
+$originalMode = Get-ProxyMode
+$mode = if ($env:PROXIES_CFG_MODE) { $env:PROXIES_CFG_MODE } else { $originalMode }
 $taskBeforeTest = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction SilentlyContinue
 $restoreNeeded = $taskBeforeTest -and $taskBeforeTest.State -eq 'Running'
 try {
@@ -46,12 +46,17 @@ try {
     Write-Host '=== Phase: setup ===' -ForegroundColor Cyan
     & "$PSScriptRoot\setup.ps1"
     if ($LASTEXITCODE -ne 0) { throw 'Proxy setup failed.' }
+    if ((Get-ProxyMode) -ne $mode) { throw "Setup did not restore $mode mode." }
     $restoreNeeded = $false
 } finally {
     if ($restoreNeeded) {
         Write-Warning 'Restoring the previously running proxy after failed or interrupted test setup.'
-        & "$PSScriptRoot\setup.ps1"
-        if ($LASTEXITCODE -ne 0) { throw 'Proxy restoration failed; run make setup.' }
+        $requestedMode = $env:PROXIES_CFG_MODE
+        try {
+            $env:PROXIES_CFG_MODE = $originalMode
+            & "$PSScriptRoot\setup.ps1"
+            if ($LASTEXITCODE -ne 0) { throw 'Proxy restoration failed; run make setup.' }
+        } finally { $env:PROXIES_CFG_MODE = $requestedMode }
     }
 }
 
@@ -61,14 +66,17 @@ Write-Host '=== Verify: pre-flight ===' -ForegroundColor Cyan
 Write-Result 'sing-box process running' ([bool](Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue))
 Write-Result "$TunAdapterName adapter present" ([bool](Get-NetAdapter -Name $TunAdapterName -ErrorAction SilentlyContinue))
 
-Write-Host '=== Verify: outbounds distinct ===' -ForegroundColor Cyan
+Write-Host "=== Verify: $mode exit addresses ===" -ForegroundColor Cyan
 $directIp = Test-Outbound $DirectTestUrl
 $itIp     = Test-Outbound $ProxyItTestUrl
 $ruIp     = Test-Outbound $ProxyRuTestUrl
 Write-Result 'direct IP non-empty'   ([bool]$directIp)
 Write-Result 'proxy_it IP non-empty' ([bool]$itIp)
 Write-Result 'proxy_ru IP non-empty' ([bool]$ruIp)
-if ($directIp -and $itIp -and $ruIp) {
+if ($mode -ne 'normal') {
+    Write-Result 'travel exit differs from proxy down' ($itIp -ne $d)
+    Write-Result 'all probes use travel exit' ($directIp -eq $itIp -and $ruIp -eq $itIp)
+} elseif ($directIp -and $itIp -and $ruIp) {
     Write-Host "[test] IPs: direct=$directIp it=$itIp ru=$ruIp" -ForegroundColor DarkGray
     Write-Result 'direct != proxy_it'   ($directIp -ne $itIp) -Detail "both=$directIp"
     Write-Result 'direct != proxy_ru'   ($directIp -ne $ruIp) -Detail "both=$directIp"
@@ -88,7 +96,7 @@ if ((& curl.exe -V) -match 'HTTP3') {
 }
 
 $sshTestCmd = (Get-Content $SecretsFile -Raw | ConvertFrom-Json).PSObject.Properties['ssh_test_command']
-if ($sshTestCmd -and $sshTestCmd.Value) {
+if ($mode -eq 'normal' -and $sshTestCmd -and $sshTestCmd.Value) {
     Write-Host '=== Verify: SSH to deploy host (direct routing) ===' -ForegroundColor Cyan
     $tokens = @($sshTestCmd.Value -split '\s+' | Where-Object { $_ })
     $exe = $tokens[0]

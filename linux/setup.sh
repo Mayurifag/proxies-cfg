@@ -19,27 +19,7 @@ systemd_quote() {
 	printf '"%s"' "$s"
 }
 
-mkdir -p "$RUNTIME_DIR/bin" "$RULE_SET_DIR" "$GEODATA_DIR"
-
-case "$(uname -m)" in
-x86_64) SINGBOX_ARCH=linux-amd64 ;;
-aarch64) SINGBOX_ARCH=linux-arm64 ;;
-*)
-	echo "Unsupported arch: $(uname -m)" >&2
-	exit 1
-	;;
-esac
-export SINGBOX_ARCH SINGBOX_BIN RUNTIME_DIR
-
-echo "[setup] arch=$SINGBOX_ARCH"
-bash shared/install_singbox.sh
-
-echo '[setup] geodata + rule-sets'
-bash linux/update_geodata.sh
-
-echo '[setup] build config'
-generate_singbox_config
-
+prepare_runtime
 bash linux/ufw.sh install
 
 echo "[setup] install systemd unit ($SERVICE_NAME)"

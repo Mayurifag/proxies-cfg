@@ -29,7 +29,6 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
 
 import sub_parse
 from proxies_conf import all_of_kind, load
@@ -39,6 +38,8 @@ from proxies_conf import all_of_kind, load
 # binds outbound sockets to the TUN address and packets never reach sing-box).
 _AUTO_REDIRECT = sys.platform == "linux"
 LOCAL_DOMAINS = ["test"]
+MODES = ("normal", "travel-tcp", "travel-udp")
+TRAVEL_OUTBOUND_TAG = "proxy_it"
 
 
 def _base_config(
@@ -81,7 +82,7 @@ def _base_config(
         "log": log,
         "dns": {
             "servers": dns_servers,
-            "rules": [],
+            "rules": [{"query_type": ["A"], "action": "route", "server": "fakeip"}],
             "final": "doh-google",
             "strategy": "prefer_ipv4",
         },
@@ -124,11 +125,20 @@ def _missing_outbounds(proxies: dict, secrets: dict) -> list[str]:
     return missing
 
 
-def _proxy(entry: dict, tag: str) -> dict:
+def _proxy(entry: dict, tag: str, mode: str = "normal") -> dict:
     try:
-        if uri := entry.get("uri"):
-            return sub_parse.parse_uri(uri, tag)
-        return sub_parse.fetch_outbound(entry["sub_url"], tag)
+        uris = (
+            [uri]
+            if (uri := entry.get("uri"))
+            else sub_parse.fetch_uris(entry["sub_url"])
+        )
+        if mode == "normal":
+            protocol = "vless" if tag == TRAVEL_OUTBOUND_TAG else None
+            return sub_parse.select_outbound(uris, tag, protocol)
+        tcp = sub_parse.travel_tcp(uris, tag)
+        if mode == "travel-tcp":
+            return tcp
+        return sub_parse.select_outbound(uris, tag, "hysteria2", tcp["server"])
     except (http.client.HTTPException, OSError, RuntimeError, ValueError) as exc:
         msg = f"Could not fetch or parse the outbound for {tag} ({type(exc).__name__})"
         raise SystemExit(msg) from None
@@ -182,12 +192,10 @@ def _resolve_ipv4(host: str) -> list[str]:
     return addresses
 
 
-def _endpoint_ips(hosts: set[str], parsed: list[dict[str, Any]]) -> list[str]:
+def _endpoint_ips(hosts: set[str]) -> list[str]:
     # Pin proxy server + panel IPs to direct so raw-IP connections (SSH,
     # deploy scripts) bypass TUN even when the IP would otherwise match
     # a geoip rule the proxy belongs to.
-    hosts.update(server for proxy in parsed if (server := proxy.get("server")))
-    hosts = {host.rstrip(".") for host in hosts}
     if not hosts:
         return []
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -265,42 +273,57 @@ def _route_rules(proxies: dict, endpoint_ips: list[str] | None = None) -> list[d
     )
 
 
-def _domain_dns_rules(
-    homelab_domains: list[str], real_dns_direct_domains: list[str]
-) -> list[dict]:
-    rules = []
-    if real_dns_direct_domains:
-        rules.append({"domain_suffix": real_dns_direct_domains, "server": "doh-google"})
-    if homelab_domains:
-        rules.append({"domain_suffix": homelab_domains, "server": "doh-google"})
-    # Keep FakeIP for A queries. Public AAAA queries fall through to DoH.
-    rules.append({"query_type": ["A"], "action": "route", "server": "fakeip"})
-    return rules
-
-
-def build(  # noqa: PLR0913
-    proxies_path: str,
+def _travel_config(
+    cfg: dict,
+    proxies: dict,
     secrets: dict,
-    rule_set_dir: str,
-    interface_name: str | None = None,
-    log_output: str | None = None,
-    local_dns_server: str | None = None,
+    mode: str,
 ) -> dict:
-    cfg = _base_config(log_output, local_dns_server)
-    cfg["experimental"] = {
-        "cache_file": {
-            "enabled": True,
-            "path": str(Path(rule_set_dir).parent / "cache.db"),
-            "store_fakeip": True,
-        }
+    tag = TRAVEL_OUTBOUND_TAG
+    if tag not in proxies or _missing_outbounds({tag: {}}, secrets):
+        msg = f"travel mode requires a {tag} subscription"
+        raise SystemExit(msg)
+    entry = secrets[tag]
+    outbound = _proxy(entry, tag, mode)
+    subscription_host = None if entry.get("uri") else _subscription_host(entry, tag)
+    endpoint_hosts = {
+        host.rstrip(".") for host in (subscription_host, outbound.get("server")) if host
     }
-    if interface_name:
-        cfg["inbounds"][0]["interface_name"] = interface_name
+    endpoint_ips = []
+    endpoint_domains = []
+    for host in sorted(endpoint_hosts):
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            endpoint_domains.append(host)
+        else:
+            endpoint_ips.append(str(ip))
+    bootstrap = {"server": "bootstrap", "strategy": "prefer_ipv4"}
+    outbound["domain_resolver"] = bootstrap
+    cfg["outbounds"][0]["domain_resolver"] = bootstrap
+    cfg["outbounds"].append(outbound)
+    cfg["dns"]["servers"].insert(1, {"type": "local", "tag": "bootstrap"})
+    for server in cfg["dns"]["servers"]:
+        if server["tag"] in {"doh-cf", "doh-google"}:
+            server["detour"] = tag
+    if endpoint_domains:
+        cfg["dns"]["rules"].insert(
+            0, {"domain": endpoint_domains, "server": "bootstrap"}
+        )
+        cfg["route"]["rules"].append({"domain": endpoint_domains, "outbound": "direct"})
+    if endpoint_ips:
+        cfg["route"]["rules"].append({"ip_cidr": endpoint_ips, "outbound": "direct"})
+    cfg["route"]["final"] = tag
+    return cfg
 
-    proxies = load(proxies_path)
+
+def _direct_domains(cfg: dict, secrets: dict, local_dns_server: str | None) -> None:
     homelab_domains = _secret_domains(secrets, "homelab_domains")
     real_dns_direct_domains = _secret_domains(secrets, "real_dns_direct_domains")
-    cfg["dns"]["rules"] = _domain_dns_rules(homelab_domains, real_dns_direct_domains)
+    dns_rules = cfg["dns"]["rules"]
+    for domains in (homelab_domains, real_dns_direct_domains):
+        if domains:
+            dns_rules.insert(0, {"domain_suffix": domains, "server": "doh-google"})
     if local_dns_server:
         local_dns_rules = [{"domain_suffix": LOCAL_DOMAINS, "server": "local"}]
         if homelab_domains:
@@ -321,44 +344,52 @@ def build(  # noqa: PLR0913
                     },
                 ]
             )
-        cfg["dns"]["rules"][0:0] = local_dns_rules
-        cfg["route"]["rules"].extend(
-            [
-                {
-                    "domain_suffix": LOCAL_DOMAINS,
-                    "action": "resolve",
-                    "server": "local",
-                    "strategy": "prefer_ipv4",
-                },
-                {"domain_suffix": LOCAL_DOMAINS, "outbound": "direct"},
-            ]
-        )
-    # Use the LAN override when available and public NetBird DNS when roaming.
-    if homelab_domains:
-        cfg["route"]["rules"].extend(
-            [
-                {
-                    "domain_suffix": homelab_domains,
-                    "action": "resolve",
-                    "strategy": "prefer_ipv4",
-                },
-                {"domain_suffix": homelab_domains, "outbound": "direct"},
-            ]
-        )
-    # NetBird's protected dialer bypasses the TUN and cannot reach fake IPs.
-    if real_dns_direct_domains:
-        cfg["route"]["rules"].extend(
-            [
-                {
-                    "domain_suffix": real_dns_direct_domains,
-                    "action": "resolve",
-                    "server": "doh-google",
-                    "strategy": "prefer_ipv4",
-                },
-                {"domain_suffix": real_dns_direct_domains, "outbound": "direct"},
-            ]
-        )
+        dns_rules[:0] = local_dns_rules
+    for domains, server in (
+        (LOCAL_DOMAINS if local_dns_server else [], "local"),
+        (homelab_domains, None),
+        (real_dns_direct_domains, "doh-google"),
+    ):
+        if domains:
+            resolve = {
+                "domain_suffix": domains,
+                "action": "resolve",
+                "strategy": "prefer_ipv4",
+            }
+            if server:
+                resolve["server"] = server
+            cfg["route"]["rules"].extend(
+                [resolve, {"domain_suffix": domains, "outbound": "direct"}]
+            )
 
+
+def build(  # noqa: PLR0913
+    proxies_path: str,
+    secrets: dict,
+    rule_set_dir: str,
+    interface_name: str | None = None,
+    log_output: str | None = None,
+    local_dns_server: str | None = None,
+    mode: str = "normal",
+) -> dict:
+    if mode not in MODES:
+        msg = f"invalid proxy mode: {mode}"
+        raise SystemExit(msg)
+    cfg = _base_config(log_output, local_dns_server if mode == "normal" else None)
+    cfg["experimental"] = {
+        "cache_file": {
+            "enabled": True,
+            "path": str(Path(rule_set_dir).parent / "cache.db"),
+            "store_fakeip": True,
+        }
+    }
+    if interface_name:
+        cfg["inbounds"][0]["interface_name"] = interface_name
+    proxies = load(proxies_path)
+    if mode != "normal":
+        return _travel_config(cfg, proxies, secrets, mode)
+
+    _direct_domains(cfg, secrets, local_dns_server)
     missing = _missing_outbounds(proxies, secrets)
     if missing:
         msg = f"secrets.json missing sub_url/uri for proxies.conf tag(s): {missing}"
@@ -388,7 +419,8 @@ def build(  # noqa: PLR0913
             parsed = list(pool.map(_proxy, entries.values(), entries))
     else:
         parsed = [_proxy(entry, tag) for tag, entry in entries.items()]
-    endpoint_ips = _endpoint_ips({host for host in hosts.values() if host}, parsed)
+    endpoints = set(hosts.values()) | {outbound["server"] for outbound in parsed}
+    endpoint_ips = _endpoint_ips({host.rstrip(".") for host in endpoints if host})
     cfg["route"]["rules"].extend(_route_rules(proxies, endpoint_ips))
     cfg["outbounds"].extend(parsed)
 
@@ -402,6 +434,7 @@ def main() -> int:
     p.add_argument("--interface-name", default=None)
     p.add_argument("--log-output", default=None)
     p.add_argument("--local-dns-server", default=None)
+    p.add_argument("--mode", choices=MODES, default="normal")
     args = p.parse_args()
     try:
         secrets = json.load(sys.stdin)
@@ -416,6 +449,7 @@ def main() -> int:
         args.interface_name,
         args.log_output,
         args.local_dns_server,
+        args.mode,
     )
     json.dump(cfg, sys.stdout, indent=2)
     return 0
