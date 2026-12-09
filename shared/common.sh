@@ -7,7 +7,7 @@ export PROXIES_CONF SECRETS_FILE
 
 resolve_proxy_mode() {
 	if [[ -f "$SINGBOX_CONFIG" ]]; then
-		jq -er -f shared/config_mode.jq "$SINGBOX_CONFIG"
+		jq -er -f shared/config_status.jq "$SINGBOX_CONFIG"
 	else
 		echo normal
 	fi

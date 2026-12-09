@@ -11,6 +11,12 @@ GEODATA_DIR="$RUNTIME_DIR/geodata"
 GENERATE_CONFIG="$OS_TAG/generate_config.sh"
 export RULE_SET_DIR GEODATA_DIR SINGBOX_LOG
 
+print_proxy_config_status() {
+	local input="$SINGBOX_CONFIG"
+	[[ -f "$input" ]] || input=-n
+	jq -er --argjson summary true -f shared/config_status.jq "$input"
+}
+
 prepare_runtime() {
 	local arch
 	arch=$(uname -m)

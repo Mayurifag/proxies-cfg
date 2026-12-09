@@ -4,8 +4,7 @@ cd "$(dirname "$0")/.."
 source macos/common.sh
 assert_root "$@"
 
-echo "=== mode ==="
-resolve_proxy_mode
+print_proxy_config_status
 echo
 
 for label in "${LABELS[@]}"; do

@@ -51,7 +51,7 @@ function Assert-Unlocked {
 
 function Get-ProxyMode {
     if (-not (Test-Path -LiteralPath $SingboxConfig)) { return 'normal' }
-    $mode = & jq -er -f (Join-Path $RepoRoot 'shared/config_mode.jq') $SingboxConfig
+    $mode = & jq -er -f (Join-Path $RepoRoot 'shared/config_status.jq') $SingboxConfig
     if ($LASTEXITCODE -ne 0) { throw 'Cannot determine installed proxy mode.' }
     return $mode
 }

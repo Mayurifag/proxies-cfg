@@ -2,7 +2,9 @@
 #Requires -PSEdition Core
 . "$PSScriptRoot\common.ps1"
 
-Write-Host "Mode: $(Get-ProxyMode)"
+$configInput = if (Test-Path -LiteralPath $SingboxConfig -PathType Leaf) { $SingboxConfig } else { '-n' }
+& jq -er --argjson summary true -f (Join-Path $RepoRoot 'shared/config_status.jq') $configInput
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read proxy status.' }
 
 $tasks   = Get-ScheduledTask -TaskName $TaskNameSingbox, $TaskNameGeodata -ErrorAction SilentlyContinue
 $procs   = Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue
