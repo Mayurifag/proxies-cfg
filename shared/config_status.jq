@@ -7,18 +7,44 @@ def proxy_mode:
     else error("unknown travel outbound") end
   else error("unknown final route") end;
 
-def protocol:
+def protocol_name:
   if .type == "direct" then "direct (no proxy)"
-  elif .type == "hysteria2" then "Hysteria2 (QUIC/UDP)"
+  elif .type == "hysteria2" then "Hysteria2"
   elif .type == "vless" then
     (.transport.type // "") as $transport |
-    (.tls.reality.enabled == true) as $reality |
     "VLESS" +
     (if $transport == "" then "" else " + \($transport | ascii_upcase)" end) +
-    (if $reality then " + REALITY" elif .tls.enabled then " + TLS" else "" end) +
-    (if $transport == "xhttp" and .tls.enabled and .tls.alpn[0] == "h3"
-     then " (QUIC/UDP)" else " (TCP)" end)
+    (if .tls.reality.enabled == true then " + REALITY" elif .tls.enabled then " + TLS" else "" end)
   else .type end;
+
+def protocol:
+  protocol_name +
+  (if .type == "hysteria2" or
+      (.type == "vless" and .transport.type == "xhttp" and .tls.enabled and .tls.alpn[0] == "h3")
+   then " (QUIC/UDP)"
+   elif .type == "vless" then " (TCP)"
+   else "" end);
+
+def card($heading; $rows):
+  {heading: "sing-box · \($heading)", rows: $rows};
+
+def status_card($mode):
+  if $mode == "normal" then
+    .route.rules as $rules |
+    card("Normal"; [
+      ((["Via Russia", "proxy_ru"], ["Via Italy", "proxy_it"]) as [$label, $tag] |
+       select(any($rules[]; .outbound == $tag)) |
+       [$label, "Matching traffic", $tag]),
+      ["Direct", "Default route", "direct"]
+    ])
+  elif $mode == "travel-tcp" or $mode == "travel-udp" then
+    (.outbounds[] | select(.tag == "proxy_it") | protocol_name) as $protocol |
+    card("Travel"; [["Route", "Via Italy by default", "proxy_it"], ["Via", $protocol, $mode]])
+  elif $mode == "off" then
+    card("Off"; [["Status", "Service not running"]])
+  else
+    card("Unknown"; [["Status", "Routing mode unreadable"]])
+  end;
 
 def match_values($key):
   [.[] | .[$key][]?] | unique | select(length > 0);
@@ -49,7 +75,11 @@ def routing_summary:
     then "    Proxy/subscription endpoint bypass: \(.)"
     else "    Matches: \(.)" end));
 
-if $ARGS.named.summary then
+if $ARGS.named.card == "config" then
+  select(length == 1) | .[0] | status_card(proxy_mode)
+elif $ARGS.named.card then
+  status_card($ARGS.named.card)
+elif $ARGS.named.summary then
   (if . == null or . == [] then "No installed proxy config."
    else "Mode: \(proxy_mode)", routing_summary end),
   "",

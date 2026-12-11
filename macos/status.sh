@@ -1,6 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+if [[ ${1:-} == --json ]]; then
+	export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+	if ! launchctl print system/com.proxies-cfg.singbox 2>/dev/null |
+		awk '$1 == "state" && $2 == "=" && !seen++ { state = $3 } END { exit (state != "running") }'; then
+		exec jq -cn --arg card off -f shared/config_status.jq
+	fi
+	jq -ces --arg card config -f shared/config_status.jq macos/runtime/config.json 2>/dev/null ||
+		exec jq -cn --arg card unknown -f shared/config_status.jq
+	exit
+fi
+
 source macos/common.sh
 assert_root "$@"
 
