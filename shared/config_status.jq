@@ -25,29 +25,12 @@ def protocol:
    elif .type == "vless" then " (TCP)"
    else "" end);
 
-def card($heading; $rows):
-  {heading: "sing-box · \($heading)", rows: $rows};
-
-def status_card($mode):
-  if $mode == "normal" then
-    .route.rules as $rules |
-    card("Normal"; [
-      ((["Via Russia", "proxy_ru"], ["Via Italy", "proxy_it"]) as [$label, $tag] |
-       select(any($rules[]; .outbound == $tag)) |
-       [$label, "Matching traffic", $tag]),
-      ["Direct", "Default route", "direct"]
-    ])
-  elif $mode == "travel-tcp" or $mode == "travel-udp" then
-    (.outbounds[] | select(.tag == "proxy_it") | protocol_name) as $protocol |
-    card("Travel"; [["Route", "Via Italy by default", "proxy_it"], ["Via", $protocol, $mode]])
-  elif $mode == "off" then
-    card("Off"; [["Status", "Service not running"]])
-  else
-    card("Unknown"; [["Status", "Routing mode unreadable"]])
-  end;
-
 def match_values($key):
   [.[] | .[$key][]?] | unique | select(length > 0);
+
+def catch_all_versions:
+  [.[] | select(.domain_suffix == null) | .ip_version | values] |
+  unique | select(length > 0) | map("IPv\(.)");
 
 def rule_summary:
   [
@@ -57,10 +40,41 @@ def rule_summary:
     (match_values("domain") | "exact domains: \(length)"),
     (match_values("protocol") | "protocols: \(join(", "))"),
     (match_values("rule_set") | "rule sets: \(join(", "))"),
-    (map(select(has("domain_suffix") | not)) | map(.ip_version | values) | unique[] |
-     "IPv\(.) catch-all"),
+    (catch_all_versions[] | "\(.) catch-all"),
     (match_values("ip_cidr") | "IP addresses/ranges: \(length)")
   ] | join("; ");
+
+def counted($key; $noun):
+  match_values($key) | "\(length) \($noun)\(if length == 1 then "" else "s" end)";
+
+def compact_rule_summary:
+  [
+    (catch_all_versions | join("/")),
+    counted("domain_suffix"; "domain"),
+    counted("rule_set"; "rule set"),
+    counted("protocol"; "protocol")
+  ] | (.[:2] | join(" · ")) + (if length > 2 then "…" else "" end);
+
+def card($heading; $rows):
+  {heading: "sing-box · \($heading)", rows: $rows};
+
+def status_card($mode):
+  if $mode == "normal" then
+    .route.rules as $rules |
+    card("Normal"; [
+      ((["Russia", "proxy_ru"], ["Italy", "proxy_it"]) as [$label, $tag] |
+       [$rules[] | select(.outbound == $tag)] | select(length > 0) |
+       [$label, compact_rule_summary, rule_summary]),
+      ["Direct", "Everything else", "direct"]
+    ])
+  elif $mode == "travel-tcp" or $mode == "travel-udp" then
+    (.outbounds[] | select(.tag == "proxy_it") | protocol_name) as $protocol |
+    card("Travel"; [["Route", "Via Italy by default", "proxy_it"], ["Via", $protocol, $mode]])
+  elif $mode == "off" then
+    card("Off"; [["Status", "Service not running"]])
+  else
+    card("Unknown"; [["Status", "Routing mode unreadable"]])
+  end;
 
 def routing_summary:
   .route as $route |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -15,6 +16,61 @@ from pathlib import Path
 from zipfile import ZipFile
 
 REPO = Path(__file__).resolve().parent.parent
+STATUS_FILTER = REPO / "shared/config_status.jq"
+
+
+class StatusTest(unittest.TestCase):
+    def test_status_without_config(self) -> None:
+        output = subprocess.check_output(
+            ["jq", "-ern", "--argjson", "summary", "true", "-f", STATUS_FILTER],
+            text=True,
+        )
+        assert "No installed proxy config." in output
+
+    def test_normal_status_card(self) -> None:
+        rules = [
+            {"outbound": "proxy_ru", "protocol": ["http", "tls"]},
+            {"outbound": "proxy_it", "domain_suffix": ["example.org"]},
+            {"outbound": "proxy_it", "rule_set": ["geosite-booking"]},
+            {"outbound": "proxy_it", "ip_version": 6},
+        ]
+        output = subprocess.check_output(
+            ["jq", "-es", "--arg", "card", "config", "-f", STATUS_FILTER],
+            input=json.dumps({"route": {"final": "direct", "rules": rules}}),
+            encoding="utf-8",
+        )
+        russia, italy, direct = json.loads(output)["rows"]
+        assert russia == ["Russia", "2 protocols", "protocols: http, tls"]
+        assert italy[:2] == ["Italy", "IPv6 · 1 domain…"]
+        assert "geosite-booking" in italy[2]
+        assert direct[0] == "Direct"
+
+    def test_powershell_status_without_config(self) -> None:
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("PowerShell is not installed")
+        script = """
+$ErrorActionPreference = 'Stop'
+function Get-ScheduledTask {}
+function Get-Process {}
+function Get-NetAdapter {}
+& ./windows/status.ps1
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "shared").mkdir()
+            shutil.copy2(STATUS_FILTER, root / "shared")
+            windows = root / "windows"
+            windows.mkdir()
+            for name in ("common.ps1", "status.ps1"):
+                shutil.copy2(REPO / "windows" / name, windows / name)
+            output = subprocess.check_output(
+                [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+                cwd=root,
+                text=True,
+                timeout=20,
+            )
+            assert "No installed proxy config." in output
 
 
 @unittest.skipUnless(os.name == "posix", "Bash lifecycle runs on Unix")
@@ -24,83 +80,6 @@ class LifecycleTest(unittest.TestCase):
         uv.unlink()
         uv.write_text(f'#!/bin/sh\nshift 3\nexec {shlex.quote(sys.executable)} "$@"\n')
         uv.chmod(0o700)
-
-    def test_status_without_config_on_all_platforms(self) -> None:
-        jq = shutil.which("jq")
-        if not jq:
-            self.skipTest("jq is not installed")
-        pwsh = shutil.which("pwsh")
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            shared = root / "shared"
-            windows = root / "windows"
-            runtime = windows / "runtime"
-            shared.mkdir()
-            windows.mkdir()
-            runtime.mkdir()
-            shutil.copy2(REPO / "shared/config_status.jq", shared)
-            for name in ("common.ps1", "status.ps1"):
-                shutil.copy2(REPO / "windows" / name, windows / name)
-            (windows / "common.ps1").write_text(
-                "$Script:RepoRoot = "
-                "(Resolve-Path (Join-Path $PSScriptRoot '..')).Path\n"
-                "$Script:RuntimeDir = Join-Path $PSScriptRoot 'runtime'\n"
-                "$Script:SingboxConfig = Join-Path $RuntimeDir 'config.json'\n"
-                "$Script:TaskNameSingbox = 'proxies-cfg-singbox'\n"
-                "$Script:TaskNameGeodata = 'proxies-cfg-geodata'\n"
-                "$Script:TunAdapterName = 'singbox_tun'\n"
-            )
-            (windows / "status.ps1").write_text(
-                (windows / "status.ps1")
-                .read_text()
-                .replace(
-                    '. "$PSScriptRoot\\common.ps1"',
-                    '. "$PSScriptRoot\\common.ps1"\n'
-                    "function Get-ScheduledTask { return $null }\n"
-                    "function Get-Process { return $null }\n"
-                    "function Get-NetAdapter { return $null }",
-                )
-            )
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "import subprocess, sys; "
-                    "subprocess.run([sys.argv[1], '-er', '--argjson', 'summary', "
-                    "'true', '-f', sys.argv[2], '-n'], check=True)",
-                    jq,
-                    str(shared / "config_status.jq"),
-                ],
-                cwd=root,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            assert result.returncode == 0, result.stderr
-            assert "No installed proxy config." in result.stdout
-            if not pwsh:
-                self.skipTest("PowerShell is not installed; jq no-config path passed")
-            env = {
-                **os.environ,
-                "PATH": os.pathsep.join([str(Path(jq).parent), os.defpath]),
-            }
-            result = subprocess.run(
-                [
-                    pwsh,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-File",
-                    str(windows / "status.ps1"),
-                ],
-                cwd=root,
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            assert result.returncode == 0, result.stderr
-            assert "No installed proxy config." in result.stdout
 
     def test_add_geosite_does_not_edit_routing_when_extraction_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
