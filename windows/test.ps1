@@ -40,8 +40,8 @@ try {
     $i = Test-Outbound $ProxyItTestUrl
     $r = Test-Outbound $ProxyRuTestUrl
     Write-Result 'direct (checkip) non-empty' ([bool]$d)
-    if ($d -and $i) { Write-Result 'eth0 == checkip (proxy down)'  ($i -eq $d) -Detail "eth0=$i checkip=$d" }
-    if ($d -and $r) { Write-Result 'ident == checkip (proxy down)' ($r -eq $d) -Detail "ident=$r checkip=$d" }
+    Write-Result 'ipify == checkip (proxy down)' ([bool]$i -and $i -eq $d)
+    Write-Result 'ident == checkip (proxy down)' ([bool]$r -and $r -eq $d)
 
     Write-Host '=== Phase: setup ===' -ForegroundColor Cyan
     & "$PSScriptRoot\setup.ps1"
@@ -77,6 +77,7 @@ if ($mode -ne 'normal') {
     Write-Result 'travel exit differs from proxy down' ($itIp -ne $d)
     Write-Result 'all probes use travel exit' ($directIp -eq $itIp -and $ruIp -eq $itIp)
 } elseif ($directIp -and $itIp -and $ruIp) {
+    Write-Result 'normal direct exit matches proxy down' ($directIp -eq $d)
     Write-Host "[test] IPs: direct=$directIp it=$itIp ru=$ruIp" -ForegroundColor DarkGray
     Write-Result 'direct != proxy_it'   ($directIp -ne $itIp) -Detail "both=$directIp"
     Write-Result 'direct != proxy_ru'   ($directIp -ne $ruIp) -Detail "both=$directIp"
@@ -107,10 +108,10 @@ if ($mode -eq 'normal' -and $sshTestCmd -and $sshTestCmd.Value) {
     $sshArgs += @('-o','BatchMode=yes','-o','ConnectTimeout=5','true')
     $proc = Start-Process -FilePath $exe -ArgumentList $sshArgs -PassThru -NoNewWindow
     if ($proc.WaitForExit(10000)) {
-        Write-Result "$($sshTestCmd.Value) ok" ($proc.ExitCode -eq 0) -Detail "exit=$($proc.ExitCode)"
+        Write-Result 'SSH probe' ($proc.ExitCode -eq 0) -Detail "exit=$($proc.ExitCode)"
     } else {
         $proc.Kill()
-        Write-Result "$($sshTestCmd.Value) ok" $false -Detail 'timeout 10s (TUN may eat server IP)'
+        Write-Result 'SSH probe' $false -Detail 'timeout 10s'
     }
 }
 

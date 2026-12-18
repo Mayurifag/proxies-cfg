@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -75,17 +76,141 @@ function Get-NetAdapter {}
 
 @unittest.skipUnless(os.name == "posix", "Bash lifecycle runs on Unix")
 class LifecycleTest(unittest.TestCase):
-    def use_real_python(self, directory: Path) -> None:
-        uv = directory / "uv"
-        uv.unlink()
-        uv.write_text(f'#!/bin/sh\nshift 3\nexec {shlex.quote(sys.executable)} "$@"\n')
-        uv.chmod(0o700)
+    def test_sudo_waits_for_one_valid_entry_and_keeps_stdin_private(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for mode in ("failed", "duplicate", "passwordless", "password"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        [
+                            "/bin/bash",
+                            "-c",
+                            """
+source "$1"
+mode=$2
+kpxc-cli() {
+    echo '{"password":"example"}'
+    if [[ $mode == duplicate ]]; then echo '{"password":"other"}'; fi
+    [[ $mode != failed ]]
+}
+sudo() {
+    echo started
+    if [[ $mode == password ]]; then
+        IFS= read -r input && [[ $input == example ]] || return 1
+    fi
+    shift 4
+    "$@"
+}
+export sudo_password=previous
+run_as_root bash -c '[[ -z ${sudo_password:-} ]] && ! IFS= read -r input'
+""",
+                            "check",
+                            REPO / "shared/common.sh",
+                            mode,
+                        ],
+                        cwd=root,
+                        check=False,
+                        capture_output=True,
+                    )
+                    valid = mode in {"passwordless", "password"}
+                    assert (result.returncode == 0) == valid
+                    assert result.stdout == (b"started\n" if valid else b"")
+
+    def test_route_edit_retries_after_failed_restart_and_skips_no_op(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = self.github_commands(root, "missing")
+            env.update(PATH=env["PATH"] + os.pathsep + os.defpath, NO_GIT="1")
+            (root / "shared").symlink_to(REPO / "shared")
+            routing = root / "proxies.conf"
+            original = "[direct.domains]\nexample.org\n"
+            routing.write_text(original)
+            attempts = root / "attempts"
+
+            def edit() -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [
+                        "/bin/bash",
+                        "-c",
+                        """
+source shared/common.sh
+uv() {
+    command uv "$@" || return "$?"
+    test ! -f interrupted
+}
+restart_proxy() {
+    cat proxies.conf >> attempts
+    test -f ready
+}
+source shared/edit_route.sh add-domain new.example.org direct
+""",
+                    ],
+                    cwd=root,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                )
+
+            interrupted = root / "interrupted"
+            interrupted.touch()
+            assert edit().returncode != 0
+            assert routing.read_text() == original
+            assert not attempts.exists()
+            interrupted.unlink()
+            assert edit().returncode != 0
+            assert routing.read_text() == original
+            (root / "ready").touch()
+            assert edit().returncode == 0
+            updated = original + "new.example.org\n"
+            assert routing.read_text() == updated
+            assert edit().returncode == 0
+            assert attempts.read_text() == updated * 2
+            assert not list(root.glob(".route.*"))
+
+    def test_route_edit_preserves_concurrent_changes_without_committing(self) -> None:
+        for phase in ("edit", "restart"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = self.github_commands(root, "missing")
+                env.update(PATH=env["PATH"] + os.pathsep + os.defpath, NO_GIT="1")
+                (root / "shared").symlink_to(REPO / "shared")
+                routing = root / "proxies.conf"
+                original = "[direct.domains]\nexample.org\n"
+                routing.write_text(original)
+                result = subprocess.run(
+                    [
+                        "/bin/bash",
+                        "-c",
+                        """
+source shared/common.sh
+phase=$1
+uv() {
+    command uv "$@" || return "$?"
+    if [[ $phase == edit ]]; then echo other.example >> proxies.conf; fi
+}
+restart_proxy() { echo other.example >> proxies.conf; }
+git_commit_and_push() { touch committed; }
+source shared/edit_route.sh add-domain new.example direct
+""",
+                        "check",
+                        phase,
+                    ],
+                    cwd=root,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                )
+                assert result.returncode != 0
+                assert b"routing changed" in result.stderr
+                added = "new.example\n" if phase == "restart" else ""
+                assert routing.read_text() == original + added + "other.example\n"
+                assert not (root / "committed").exists()
+                assert not list(root.glob(".route.*"))
 
     def test_add_geosite_does_not_edit_routing_when_extraction_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             env = self.github_commands(root, "missing")
-            self.use_real_python(Path(env["PATH"]))
             shared = root / "shared"
             shared.mkdir()
             for name in ("proxies_conf.py", "extract_rule_sets.py"):
@@ -106,6 +231,7 @@ class LifecycleTest(unittest.TestCase):
                 NO_GIT="1",
                 GEODATA_DIR=str(geodata),
                 RULE_SET_DIR=str(rules),
+                SINGBOX_BIN=str(root / "sing-box"),
             )
             with ZipFile(geodata / "sing-box.zip", "w") as archive:
                 archive.writestr("rule-set-geosite/geosite-booking.srs", b"booking")
@@ -224,9 +350,11 @@ esac
 case "$1" in
     release)
         [ "$2" = download ] && [ "$3" = v1.2.3 ] || exit 90
+        case "$*" in *sing-box.zip*) TEST_ASSET=${TEST_RULES:-$TEST_ASSET} ;; esac
         while [ "$#" -gt 1 ] && [ "$1" != --output ]; do shift; done
         [ "$1" = --output ] || exit 90
         if [ "$2" != - ]; then exec > "$2"; fi
+        if [ -n "$TEST_ASSET" ]; then exec /bin/cat "$TEST_ASSET"; fi
         printf '\\000\\377gh' ;;
     api) printf 'v1.2.3\\n' ;;
     *) exit 90 ;;
@@ -238,9 +366,9 @@ esac
         curl.write_text("#!/bin/sh\nprintf 'curl\\n' >> \"$CALL_LOG\"\nexit 1\n")
         curl.chmod(0o700)
         (directory / "curl.exe").symlink_to(curl)
-        uv = shutil.which("uv")
-        assert uv, "uv is required"
-        (directory / "uv").symlink_to(uv)
+        uv = directory / "uv"
+        uv.write_text(f'#!/bin/sh\nshift 3\nexec {shlex.quote(sys.executable)} "$@"\n')
+        uv.chmod(0o700)
         return {
             **os.environ,
             "PATH": str(directory),
@@ -306,35 +434,13 @@ esac
             assert failed.returncode != 0
 
     def test_github_downloads_require_authenticated_gh(self) -> None:
-        script = (
-            'source "$1"; github_connect && tag=$(github_latest_tag owner/repo) && '
-            'github_release_download owner/repo "$tag" asset.tar.gz "$2"'
-        )
-        for mode, calls in self.github_cases():
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                env = self.github_commands(root, mode)
-                destination = root / "download"
-                result = subprocess.run(
-                    [
-                        "/bin/bash",
-                        "-c",
-                        script,
-                        "check",
-                        str(REPO / "shared/github.sh"),
-                        str(destination),
-                    ],
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                assert (result.returncode == 0) == (mode == "success"), result.stderr
-                self.check_github_calls(root, mode, calls, destination)
+        self.check_downloads("unix")
 
-    def github_cases(self) -> list[tuple[str, list[str]]]:
-        return [
+    def test_powershell_github_downloads_preserve_binary_output(self) -> None:
+        self.check_downloads("windows")
+
+    def check_downloads(self, platform: str) -> None:
+        for mode, calls in [
             ("success", ["auth", "api", "release"]),
             ("asset-fail", ["auth", "api", "release"]),
             ("asset-empty", ["auth", "api", "release"]),
@@ -343,111 +449,57 @@ esac
             ("stall", ["auth", "api"]),
             ("unauth", ["auth"]),
             ("missing", []),
-        ]
-
-    def check_github_calls(
-        self, root: Path, mode: str, expected: list[str], destination: Path
-    ) -> None:
-        assert (root / "calls").read_text().splitlines() == expected
-        if mode == "success":
-            assert destination.read_bytes() == b"\x00\xffgh"
-        if mode == "stall":
-            pid = (root / "calls.pid").read_text()
-            assert (
-                subprocess.run(
-                    ["/bin/kill", "-0", pid], check=False, capture_output=True
-                ).returncode
-                != 0
-            )
-
-    def test_failed_geodata_download_keeps_cached_archive(self) -> None:
-        for mode in ("success", "asset-fail", "fail", "missing", "unauth"):
-            with (
-                self.subTest(mode=mode),
-                tempfile.TemporaryDirectory() as temporary,
-            ):
-                root = Path(temporary)
-                env = self.github_commands(root, mode)
-                directory = Path(env["PATH"])
-                self.use_real_python(directory)
-                geodata = root / "geodata"
-                geodata.mkdir()
-                old = geodata / "sing-box.zip"
-                with ZipFile(old, "w") as archive:
-                    archive.writestr("rule-set-geosite/geosite-example.srs", b"rule")
-                original = old.read_bytes()
-                os.utime(old, (0, 0))
-                config = root / "proxies.conf"
-                config.write_text("[direct.geosites]\nexample\n")
-                env.update(
-                    PATH=str(directory) + os.pathsep + os.defpath,
-                    GEODATA_DIR=str(geodata),
-                    RULE_SET_DIR=str(root / "rules"),
-                    SINGBOX_LOG=str(root / "singbox.log"),
-                    PROXIES_CONF=str(config),
-                )
-                result = subprocess.run(
-                    ["/bin/bash", "shared/update_geodata_core.sh"],
-                    cwd=REPO,
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                assert result.returncode == 0, result.stderr
-                assert old.read_bytes() == original
-                assert (root / "rules/geosite-example.srs").read_bytes() == b"rule"
-                assert "curl" not in (root / "calls").read_text().splitlines()
-
-    def test_failed_singbox_update_keeps_installed_binary(self) -> None:
-        for mode in ("fail", "success"):
+        ]:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 env = self.github_commands(root, mode)
-                directory = Path(env["PATH"])
-                runtime = root / "runtime"
-                binary = runtime / "bin/sing-box"
-                binary.parent.mkdir(parents=True)
-                binary.write_text("#!/bin/sh\nexit 0\n")
-                binary.chmod(0o700)
-                sentinel = binary.parent / ".version"
-                sentinel.write_text("1.0.0")
-                env.update(
-                    PATH=str(directory) + os.pathsep + os.defpath,
-                    RUNTIME_DIR=str(runtime),
-                    SINGBOX_BIN=str(binary),
-                    SINGBOX_ARCH="linux-amd64",
-                )
-                result = subprocess.run(
-                    ["/bin/bash", "shared/install_singbox.sh"],
-                    cwd=REPO,
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                assert result.returncode == 0, result.stderr
-                assert binary.read_text() == "#!/bin/sh\nexit 0\n"
-                assert sentinel.read_text() == "1.0.0"
-                assert list(runtime.iterdir()) == [binary.parent]
-                assert "curl" not in (root / "calls").read_text().splitlines()
+                asset = root / "test release.zip"
+                with ZipFile(asset, "w") as archive:
+                    archive.writestr(
+                        "rule-set-geosite/geosite-example.srs", b"\x00\xffgh"
+                    )
+                env["TEST_ASSET"] = str(asset)
+                result = self.run_refresh(root, platform, env)
+                assert (result.returncode == 0) == (mode == "success"), result.stderr
+                assert "GitHub CLI environment not restored" not in result.stderr
+                assert (root / "calls").read_text().splitlines() == calls
+                runtime = root / platform / "runtime"
+                cached = runtime / "geodata/sing-box.zip"
+                if mode == "success":
+                    assert cached.read_bytes() == asset.read_bytes()
+                    rule = runtime / "rule-sets/geosite-example.srs"
+                    assert rule.read_bytes() == b"\x00\xffgh"
+                else:
+                    assert not cached.exists()
+                if mode == "stall":
+                    pid = (root / "calls.pid").read_text()
+                    assert (
+                        subprocess.run(
+                            ["/bin/kill", "-0", pid], check=False, capture_output=True
+                        ).returncode
+                        != 0
+                    )
 
-    def test_powershell_github_downloads_preserve_binary_output(self) -> None:
-        pwsh = shutil.which("pwsh")
-        if not pwsh:
-            self.skipTest("PowerShell is not installed")
-        script = r"""
+    def run_refresh(
+        self, root: Path, platform: str, env: dict[str, str]
+    ) -> subprocess.CompletedProcess:
+        (root / "shared").symlink_to(REPO / "shared")
+        (root / "proxies.conf").write_text("[direct.geosites]\nexample\n")
+        if platform == "windows":
+            pwsh = shutil.which("pwsh")
+            if not pwsh:
+                self.skipTest("PowerShell is not installed")
+            windows = root / "windows"
+            windows.mkdir(exist_ok=True)
+            for name in ("common.ps1", "update_geodata.ps1"):
+                shutil.copy2(REPO / "windows" / name, windows / name)
+            script = """
 $ErrorActionPreference = 'Stop'
-. (Join-Path $env:PROXY_TEST_ROOT 'windows/common.ps1')
 $env:GH_TELEMETRY = 'previous'
 $env:GH_PROMPT_DISABLED = 'previous'
 $env:GH_NO_UPDATE_NOTIFIER = 'previous'
-$destination = Join-Path $env:PROXY_TEST_ROOT 'output data.bin'
 try {
-    $tag = Get-GithubLatestTag -Repo 'owner/repo'
-    if (-not $tag) { throw 'lookup failed' }
-    Invoke-GithubReleaseDownload -Repo 'owner/repo' -Tag $tag `
-            -Asset 'asset.zip' -Destination $destination
+    & ./windows/update_geodata.ps1
 } finally {
     if ($env:GH_TELEMETRY -ne 'previous' -or $env:GH_PROMPT_DISABLED -ne 'previous' -or
         $env:GH_NO_UPDATE_NOTIFIER -ne 'previous') {
@@ -455,30 +507,30 @@ try {
     }
 }
 """
-        for mode, calls in self.github_cases():
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                env = self.github_commands(root, mode)
-                windows = root / "windows"
-                windows.mkdir()
-                shutil.copy2(REPO / "windows/common.ps1", windows / "common.ps1")
-                env.update(PROXY_TEST_ROOT=str(root))
-                result = subprocess.run(
-                    [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                assert (result.returncode == 0) == (mode == "success"), result.stderr
-                assert "GitHub CLI environment not restored" not in result.stderr
-                self.check_github_calls(root, mode, calls, root / "output data.bin")
+            command = [pwsh, "-NoProfile", "-NonInteractive", "-Command", script]
+        else:
+            command = [
+                "/bin/bash",
+                "-euc",
+                "source shared/github.sh; RUNTIME_DIR=unix/runtime; update_releases",
+            ]
+        return subprocess.run(
+            command,
+            cwd=root,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    def test_failed_geodata_download_keeps_cached_archive(self) -> None:
+        self.check_cached_archive("unix")
 
     def test_powershell_failed_geodata_keeps_cached_archive(self) -> None:
-        pwsh = shutil.which("pwsh")
-        if not pwsh:
-            self.skipTest("PowerShell is not installed")
+        self.check_cached_archive("windows")
+
+    def check_cached_archive(self, platform: str) -> None:
         for mode in ("success", "asset-fail", "fail", "missing", "unauth"):
             with (
                 self.subTest(mode=mode),
@@ -486,48 +538,175 @@ try {
             ):
                 root = Path(temporary)
                 env = self.github_commands(root, mode)
-                self.use_real_python(Path(env["PATH"]))
-                windows = root / "windows"
-                shared = root / "shared"
-                windows.mkdir()
-                shared.mkdir()
-                for name in ("common.ps1", "update_geodata.ps1"):
-                    shutil.copy2(REPO / "windows" / name, windows / name)
-                for name in (
-                    "constants.ps1",
-                    "extract_rule_sets.py",
-                    "proxies_conf.py",
-                    "rotate_logs.py",
-                ):
-                    shutil.copy2(REPO / "shared" / name, shared / name)
-                (root / "proxies.conf").write_text("[direct.geosites]\nexample\n")
-                geodata = windows / "runtime/geodata"
+                runtime = root / platform / "runtime"
+                geodata = runtime / "geodata"
                 geodata.mkdir(parents=True)
                 old = geodata / "sing-box.zip"
                 with ZipFile(old, "w") as archive:
                     archive.writestr("rule-set-geosite/geosite-example.srs", b"rule")
                 original = old.read_bytes()
-                os.utime(old, (0, 0))
-                result = subprocess.run(
-                    [
-                        pwsh,
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-File",
-                        str(windows / "update_geodata.ps1"),
-                    ],
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
+                if mode != "asset-fail":
+                    os.utime(old, (0, 0))
+                result = self.run_refresh(root, platform, env)
                 assert result.returncode == 0, result.stderr
                 assert old.read_bytes() == original
                 assert (
-                    windows / "runtime/rule-sets/geosite-example.srs"
+                    runtime / "rule-sets/geosite-example.srs"
                 ).read_bytes() == b"rule"
+                calls = (root / "calls").read_text().splitlines()
+                assert "curl" not in calls
+                if mode == "asset-fail":
+                    assert "release" in calls
+
+    def run_install(
+        self, root: Path, env: dict[str, str], arch: str, *args: str
+    ) -> None:
+        subprocess.run(
+            [
+                sys.executable,
+                REPO / "shared/releases.py",
+                root / "runtime",
+                "--install",
+                arch,
+                *args,
+            ],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+
+    def test_failed_singbox_update_keeps_installed_binary(self) -> None:
+        for mode in ("fail", "success"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = self.github_commands(root, mode)
+                runtime = root / "runtime"
+                binary = runtime / "bin/sing-box"
+                binary.parent.mkdir(parents=True)
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                binary.chmod(0o700)
+                sentinel = binary.parent / ".version"
+                sentinel.write_text("1.0.0")
+                self.run_install(root, env, "linux-amd64", "--skip-geodata")
+                assert binary.read_text() == "#!/bin/sh\nexit 0\n"
+                assert sentinel.read_text() == "1.0.0"
+                assert list(runtime.iterdir()) == [binary.parent]
                 assert "curl" not in (root / "calls").read_text().splitlines()
+
+    def test_refresh_rejects_unreadable_rules_before_replacing_live_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = self.github_commands(root, "success")
+            runtime = root / "unix/runtime"
+            binary = runtime / "bin/sing-box"
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\n[ "$1" = check ] && exit 1\n')
+            binary.chmod(0o700)
+            rule = runtime / "rule-sets/geosite-example.srs"
+            rule.parent.mkdir()
+            rule.write_bytes(b"working")
+            cached = runtime / "geodata/sing-box.zip"
+            cached.parent.mkdir()
+            asset = root / "fresh.zip"
+            for path, data in [(cached, b"working"), (asset, b"SRS\x01truncated")]:
+                with ZipFile(path, "w") as archive:
+                    archive.writestr("rule-set-geosite/geosite-example.srs", data)
+            env["TEST_ASSET"] = str(asset)
+            original = cached.read_bytes()
+            result = self.run_refresh(root, "unix", env)
+            assert result.returncode == 0, result.stderr
+            assert "Using cached geodata" in result.stderr
+            assert cached.read_bytes() == original
+            assert rule.read_bytes() == b"working"
+            assert list(rule.parent.iterdir()) == [rule]
+
+    def test_setup_repairs_a_recent_broken_geodata_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = self.github_commands(root, "success")
+            runtime = root / "runtime"
+            binary = runtime / "bin/sing-box"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o700)
+            binary.with_name(".version").write_text("1.2.3")
+            cached = runtime / "geodata/sing-box.zip"
+            cached.parent.mkdir()
+            (root / "proxies.conf").write_text("[direct.geosites]\nexample\n")
+            asset = root / "fresh.zip"
+            with ZipFile(asset, "w") as archive:
+                archive.writestr("rule-set-geosite/geosite-example.srs", b"rule")
+            env["TEST_ASSET"] = str(asset)
+            for kind in ("truncated", "missing", "empty"):
+                with self.subTest(kind=kind):
+                    if kind == "truncated":
+                        cached.write_bytes(b"truncated")
+                    else:
+                        with ZipFile(cached, "w") as archive:
+                            if kind == "empty":
+                                archive.writestr(
+                                    "rule-set-geosite/geosite-example.srs", b""
+                                )
+                    self.run_install(root, env, "linux-amd64")
+                    assert cached.read_bytes() == asset.read_bytes()
+                    assert (
+                        runtime / "rule-sets/geosite-example.srs"
+                    ).read_bytes() == b"rule"
+
+    def test_first_install_rechecks_rules_with_the_staged_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = self.github_commands(root, "success")
+            runtime = root / "runtime"
+            cached = runtime / "geodata/sing-box.zip"
+            rule = runtime / "rule-sets/geosite-example.srs"
+            cached.parent.mkdir(parents=True)
+            rule.parent.mkdir()
+            rule.write_bytes(b"truncated")
+            (root / "proxies.conf").write_text("[direct.geosites]\nexample\n")
+            rules = root / "fresh.zip"
+            for path, data in [(cached, b"truncated"), (rules, b"working")]:
+                with ZipFile(path, "w") as archive:
+                    archive.writestr("rule-set-geosite/geosite-example.srs", data)
+            asset = root / "binary.tar.gz"
+            env.update(TEST_ASSET=str(asset), TEST_RULES=str(rules))
+            binary = root / "sing-box"
+            binary.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c '"
+                "import json, sys; from pathlib import Path; "
+                'rule = json.load(sys.stdin)["route"]["rule_set"][0]; '
+                'sys.exit(Path(rule["path"]).read_bytes() != b"working")\'\n'
+            )
+            binary.chmod(0o700)
+            with tarfile.open(asset, "w:gz") as archive:
+                archive.add(binary, "sing-box-1.2.3-darwin-arm64/sing-box")
+            self.run_install(
+                root, env, "darwin-arm64", "--destination", str(root / "stage")
+            )
+            assert rule.read_bytes() == b"working"
+            assert cached.read_bytes() == rules.read_bytes()
+
+    def test_restart_stages_only_the_executable_and_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = self.github_commands(root, "success")
+            asset = root / "binary.tar.gz"
+            env["TEST_ASSET"] = str(asset)
+            binary = root / "sing-box"
+            binary.write_bytes(b"candidate")
+            binary.chmod(0o700)
+            with tarfile.open(asset, "w:gz") as archive:
+                archive.add(binary, "sing-box-1.2.3-darwin-arm64/sing-box")
+                archive.add(binary, "sing-box-1.2.3-darwin-arm64/other")
+            stage = root / "stage"
+            self.run_install(
+                root, env, "darwin-arm64", "--destination", str(stage), "--skip-geodata"
+            )
+            assert {p.name for p in stage.iterdir()} == {"sing-box", ".version"}
+            assert (stage / ".version").read_text() == "1.2.3"
+            assert (stage / "sing-box").read_bytes() == b"candidate"
+            assert os.access(stage / "sing-box", os.X_OK)
 
     def test_failed_generation_or_validation_preserves_working_config(self) -> None:
         for generator_exit, validator_exit in [(42, 0), (0, 43), (0, 0)]:
@@ -568,7 +747,97 @@ try {
                 )
                 assert not list(root.glob("config.json.*"))
 
+    def test_failed_activation_restores_config_before_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "shared").symlink_to(REPO / "shared")
+            platform = "macos" if sys.platform == "darwin" else "linux"
+            runtime = root / platform / "runtime"
+            binary = runtime / "bin/sing-box"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o700)
+            config = runtime / "config.json"
+            config.write_text("original\n")
+            (runtime.parent / "generate_config.sh").write_text("echo candidate\n")
+            result = subprocess.run(
+                [
+                    "/bin/bash",
+                    "-c",
+                    """
+source shared/runtime.sh
+restart_service() {
+    cat "$SINGBOX_CONFIG" >> attempts
+    grep -qx original "$SINGBOX_CONFIG"
+}
+activate_proxy
+""",
+                ],
+                cwd=root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode != 0
+            assert (root / "attempts").read_text() == "candidate\noriginal\n"
+            assert config.read_text() == "original\n"
+            assert not list(runtime.glob(".restart.*"))
+
+    def test_setup_rejects_bad_candidate_before_updating_installed_version(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = self.github_commands(root, "success")
+            platform = "macos" if sys.platform == "darwin" else "linux"
+            runtime = root / platform / "runtime"
+            (root / "shared").symlink_to(REPO / "shared")
+            installed = runtime / "bin/sing-box"
+            installed.parent.mkdir(parents=True)
+            installed.write_text("#!/bin/sh\nexit 0\n")
+            installed.chmod(0o700)
+            version = installed.with_name(".version")
+            version.write_text("1.0.0")
+            config = runtime / "config.json"
+            config.write_text("original")
+            (runtime.parent / "generate_config.sh").write_text("echo candidate\n")
+            candidate = root / "candidate"
+            candidate.write_text("#!/bin/sh\nprintf '%s' \"$1\" > attempted\nexit 1\n")
+            candidate.chmod(0o700)
+            asset = root / "binary.tar.gz"
+            with tarfile.open(asset, "w:gz", dereference=True) as archive:
+                for arch in (
+                    "darwin-arm64",
+                    "darwin-amd64",
+                    "linux-amd64",
+                    "linux-arm64",
+                ):
+                    archive.add(candidate, f"sing-box-1.2.3-{arch}/sing-box")
+            env.update(
+                PATH=env["PATH"] + os.pathsep + os.defpath,
+                PROXIES_CFG_MODE="travel-tcp",
+                TEST_ASSET=str(asset),
+            )
+            result = subprocess.run(
+                [
+                    "/bin/bash",
+                    "-euc",
+                    "source shared/runtime.sh; activate_proxy -Setup",
+                ],
+                cwd=root,
+                env=env,
+                check=False,
+                capture_output=True,
+            )
+            assert result.returncode != 0
+            assert (root / "attempted").read_text() == "check"
+            assert version.read_text() == "1.0.0"
+            assert installed.read_text() == "#!/bin/sh\nexit 0\n"
+            assert config.read_text() == "original"
+            assert not list(runtime.glob(".restart.*"))
+
     def test_initial_network_failure_restores_previously_running_proxy(self) -> None:
+        connection_failed = 7
         for was_running in ["0", "1"]:
             with (
                 self.subTest(was_running=was_running),
@@ -582,7 +851,7 @@ try {
                 setup = root / "setup.sh"
                 setup.write_text(f'rm -f "{marker}"\n')
                 curl = root / "curl"
-                curl.write_text("#!/bin/sh\nexit 7\n")
+                curl.write_text(f"#!/bin/sh\nexit {connection_failed}\n")
                 curl.chmod(0o700)
                 result = subprocess.run(
                     ["bash", "shared/test_core.sh"],
@@ -598,7 +867,7 @@ try {
                         "PROXY_WAS_RUNNING": was_running,
                     },
                 )
-                assert result.returncode == 7, result.stderr
+                assert result.returncode == connection_failed, result.stderr
                 assert marker.exists() == (was_running == "0")
 
     def test_termination_restores_proxy_and_preserves_signal_exit_status(self) -> None:
@@ -612,7 +881,11 @@ try {
             setup = root / "setup.sh"
             setup.write_text(f'rm -f "{down}"\n')
             curl = root / "curl"
-            curl.write_text(f'#!/bin/sh\ntouch "{ready}"\nsleep 30\n')
+            curl.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c "
+                '\'import signal, pathlib; pathlib.Path("probe-started").touch(); '
+                "signal.pause()'\n"
+            )
             curl.chmod(0o700)
             with subprocess.Popen(
                 ["bash", "shared/test_core.sh"],
@@ -635,7 +908,7 @@ try {
                     assert ready.exists(), "Probe did not start"
                     os.killpg(process.pid, signal.SIGTERM)
                     process.communicate(timeout=5)
-                    assert process.returncode == 143
+                    assert process.returncode == 128 + signal.SIGTERM
                     assert not down.exists()
                 finally:
                     if process.poll() is None:

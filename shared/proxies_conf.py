@@ -40,18 +40,33 @@ import sys
 import tempfile
 from pathlib import Path
 
+type Sections = dict[str, list[str]]
+type Proxies = dict[str, Sections]
+
 KINDS = ("domains", "protocols", "geosites", "geoips", "ip_versions")
 _HEADER = re.compile(r"^\[([A-Za-z0-9_]+)\.(" + "|".join(KINDS) + r")\]$")
-_DOMAIN = re.compile(r"[\w.-]+")
+_DOMAIN = re.compile(r"\.?[\w-]+(?:\.[\w-]+)*")
 _CATEGORY = re.compile(r"[a-z0-9!@._-]+")
 
 
 def _valid_value(kind: str, value: str) -> bool:
     if kind == "domains":
-        return bool(_DOMAIN.fullmatch(value)) and value.strip(".") != ""
+        return bool(_DOMAIN.fullmatch(value))
     if kind in {"geosites", "geoips"}:
         return bool(_CATEGORY.fullmatch(value))
+    if kind == "ip_versions":
+        return value in {"4", "6"}
     return True
+
+
+def _domain(value: str) -> str:
+    value = value.strip().lower().removeprefix("domain:")
+    value = value.removeprefix("http://").removeprefix("https://")
+    domain = value.partition("/")[0].removesuffix(".")
+    if not _valid_value("domains", domain):
+        msg = "invalid domains entry"
+        raise ValueError(msg)
+    return domain
 
 
 def normalize_geosite(value: str) -> str:
@@ -62,8 +77,8 @@ def normalize_geosite(value: str) -> str:
     return value
 
 
-def load(path: str) -> dict[str, dict[str, list[str]]]:
-    out: dict[str, dict[str, list[str]]] = {}
+def load(path: str | Path) -> Proxies:
+    out: Proxies = {}
     cur: list[str] | None = None
     kind = ""
     with Path(path).open(encoding="utf-8") as f:
@@ -79,7 +94,9 @@ def load(path: str) -> dict[str, dict[str, list[str]]]:
             if cur is None or line.startswith("["):
                 msg = f"{path}:{number}: invalid or missing section header"
                 raise ValueError(msg)
-            if kind in {"geosites", "geoips"}:
+            if kind == "domains":
+                line = line.lower().removesuffix(".")
+            elif kind in {"geosites", "geoips"}:
                 line = line.lower()
             if not _valid_value(kind, line):
                 msg = f"{path}:{number}: invalid {kind} entry"
@@ -88,7 +105,7 @@ def load(path: str) -> dict[str, dict[str, list[str]]]:
     return out
 
 
-def dump(data: dict[str, dict[str, list[str]]], path: str) -> None:
+def dump(data: Proxies, path: str) -> None:
     parts: list[str] = []
     for tag, kinds in data.items():
         if not any(kinds.values()):
@@ -114,11 +131,28 @@ def dump(data: dict[str, dict[str, list[str]]], path: str) -> None:
         staged.replace(target)
 
 
-def all_of_kind(data: dict, kind: str) -> list[str]:
-    out: set[str] = set()
-    for kinds in data.values():
-        out.update(kinds.get(kind, []))
-    return sorted(out)
+def rule_set_tags(sections: Sections, prefix: str) -> list[str]:
+    return sorted({f"{prefix}-{name}" for name in sections.get(f"{prefix}s", [])})
+
+
+def all_rule_sets(proxies: Proxies) -> list[str]:
+    return sorted(
+        {
+            tag
+            for sections in proxies.values()
+            for prefix in ("geoip", "geosite")
+            for tag in rule_set_tags(sections, prefix)
+        }
+    )
+
+
+def local_rule_set(path: Path) -> dict[str, str]:
+    return {
+        "type": "local",
+        "tag": path.stem,
+        "format": "binary",
+        "path": path.as_posix(),
+    }
 
 
 def select_tag(path: str, choice: str) -> str:
@@ -159,10 +193,7 @@ def _add_value(path: str, tag: str, kind: str, value: str) -> int:
 
 
 def add_domain(path: str, tag: str, domain: str) -> int:
-    if not _valid_value("domains", domain):
-        msg = "invalid domains entry"
-        raise ValueError(msg)
-    return _add_value(path, tag, "domains", domain)
+    return _add_value(path, tag, "domains", _domain(domain))
 
 
 def add_geosite(path: str, tag: str, geosite: str) -> int:
@@ -170,9 +201,7 @@ def add_geosite(path: str, tag: str, geosite: str) -> int:
 
 
 def _remove_domain(path: str, domain: str) -> int:
-    if not _valid_value("domains", domain):
-        msg = "invalid domains entry"
-        raise ValueError(msg)
+    domain = _domain(domain)
     data = load(path)
     found = False
     for kinds in data.values():
@@ -189,21 +218,22 @@ def _remove_domain(path: str, domain: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) in (3, 4) and argv[1] == "select-tag":
-        print(select_tag(argv[2], argv[3] if len(argv) == 4 else ""))
-        return 0
-    if len(argv) == 3 and argv[1] == "tags":
-        for t in load(argv[2]):
-            print(t)
-        return 0
-    if len(argv) == 5 and argv[1] == "add-domain":
-        return add_domain(argv[4], argv[2], argv[3])
-    if len(argv) == 5 and argv[1] == "add-geosite":
-        return add_geosite(argv[4], argv[2], argv[3])
-    if len(argv) == 4 and argv[1] == "remove-domain":
-        return _remove_domain(argv[3], argv[2])
-    print(__doc__, file=sys.stderr)
-    return 2
+    match argv:
+        case [_, "select-tag", path, *choice] if len(choice) <= 1:
+            print(select_tag(path, choice[0] if choice else ""))
+        case [_, "tags", path]:
+            for tag in load(path):
+                print(tag)
+        case [_, "add-domain", tag, domain, path]:
+            return add_domain(path, tag, domain)
+        case [_, "add-geosite", tag, geosite, path]:
+            return add_geosite(path, tag, geosite)
+        case [_, "remove-domain", domain, path]:
+            return _remove_domain(path, domain)
+        case _:
+            print(__doc__, file=sys.stderr)
+            return 2
+    return 0
 
 
 if __name__ == "__main__":

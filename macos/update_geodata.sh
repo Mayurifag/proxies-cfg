@@ -2,4 +2,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source macos/common.sh
-exec bash shared/update_geodata_core.sh
+assert_root "$@"
+update_releases

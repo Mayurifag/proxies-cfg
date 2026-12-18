@@ -19,7 +19,13 @@ systemd_quote() {
 	printf '"%s"' "$s"
 }
 
-prepare_runtime
+if [[ ${1:-} == -Restart && -f "$SINGBOX_CONFIG" && -x "$SINGBOX_BIN" ]] && systemctl is-active --quiet "$SERVICE_NAME"; then
+	restart_proxy -Restart
+	prefetch
+	exit 0
+fi
+
+activate_proxy -Setup
 bash linux/ufw.sh install
 
 echo "[setup] install systemd unit ($SERVICE_NAME)"
@@ -78,26 +84,15 @@ systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
 systemctl enable --now proxies-cfg-geodata.timer
 
-echo '[setup] wait for TUN'
-deadline=$(($(date +%s) + 15))
-tun_iface=""
-while (($(date +%s) < deadline)); do
-	tun_iface=$(ip -o addr show | awk -v cidr="$TUN_INET/30" '$3 == "inet" && $4 == cidr { print $2; exit }')
-	[[ -n "$tun_iface" ]] && break
-	sleep 1
-done
-[[ -n "$tun_iface" ]] || {
+wait_for_tun || {
 	systemctl status "$SERVICE_NAME" --no-pager >&2
 	journalctl -u "$SERVICE_NAME" --no-pager -n 50 >&2
 	echo "FAIL: TUN $TUN_INET not up in 15s" >&2
 	exit 1
 }
-echo "[setup] TUN: $tun_iface"
 
 resolvectl flush-caches 2>/dev/null || true
 
-for url in "${ALL_TEST_URLS[@]}"; do
-	curl -sS --max-time 10 -o /dev/null "$url" && echo "  prefetch ok: $url" || echo "  prefetch warn: $url"
-done
+prefetch
 
-echo "[setup] complete. service=$SERVICE_NAME tun=$tun_iface"
+echo "[setup] complete. service=$SERVICE_NAME"

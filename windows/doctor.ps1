@@ -4,7 +4,7 @@
 .SYNOPSIS
     Audit prerequisites + repo state for proxies-cfg on Windows.
 #>
-. "$PSScriptRoot\common.ps1"
+. "$PSScriptRoot\common.ps1" -SkipUnlock
 Set-StrictMode -Version Latest
 
 $ok = 0
@@ -34,22 +34,15 @@ Section 'gpg'
 Check 'GPG [E] subkey'    { $r = & gpg --list-secret-keys --with-subkey-fingerprints 2>$null; if ($r -match '(?m)^ssb.*\[E\]') { $true } else { throw 'no [E] subkey' } } 'gpg --edit-key <id> → addkey → encrypt-only'
 
 Section 'repo state'
-Check 'unlocked: secrets.json' { Get-Content -Raw $SecretsFile | ConvertFrom-Json | Out-Null } 'git-crypt unlock'
-Check 'unlocked: proxies.conf' { $a = @((Join-Path $RepoRoot 'shared\proxies_conf.py'), 'tags', $ProxiesConf); Invoke-Python -Arguments $a | Out-Null } 'git-crypt unlock'
+Check 'unlocked: secrets.json' { & jq -se 'length == 1 and map(objects) == .' $SecretsFile 2>$null } 'git-crypt unlock'
+Check 'unlocked: proxies.conf' { Invoke-Python @('shared/proxies_conf.py', 'tags', $ProxiesConf) } 'git-crypt unlock'
 Check 'git-crypt status clean' { & git-crypt status -e } 'git-crypt status -e'
 
 Section 'consistency'
 Check 'secrets covers proxies tags' {
     Push-Location $RepoRoot
     try {
-        & uv run --quiet python -c @"
-import json, sys
-sys.path.insert(0, 'shared')
-from build_config import _missing_outbounds
-from proxies_conf import load
-secrets = json.load(open('secrets.json'))
-sys.exit(1 if _missing_outbounds(load('proxies.conf'), secrets) else 0)
-"@
+        Get-Content -Raw $SecretsFile | & uv run --quiet python shared/outbounds.py $ProxiesConf
         if ($LASTEXITCODE -ne 0) { throw 'missing outbound config' }
     } finally { Pop-Location }
 } 'add missing <tag>.sub_url or <tag>.uri to secrets.json'

@@ -72,146 +72,135 @@ function Invoke-Python {
         $output = & uv run --quiet python @Arguments
     } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) {
-        throw "Python failed (exit $LASTEXITCODE): $($Arguments -join ' ')"
+        throw "Python failed (exit $LASTEXITCODE)"
     }
     return $output
 }
 
-function Invoke-Gh {
-    param([string[]]$Arguments, [int]$TimeoutMilliseconds = 5000)
-    $info = [System.Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = (Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.Environment['GH_TELEMETRY'] = '0'
-    $info.Environment['GH_PROMPT_DISABLED'] = '1'
-    $info.Environment['GH_NO_UPDATE_NOTIFIER'] = '1'
-    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
-    $process = [System.Diagnostics.Process]::new()
-    $process.StartInfo = $info
-    try {
-        [void]$process.Start()
-        $output = $process.StandardOutput.ReadToEndAsync()
-        $errors = $process.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
-        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
-            $process.Kill($true)
-            $process.WaitForExit()
-            throw 'gh timed out'
-        }
-        [void]$errors.GetAwaiter().GetResult()
-        if ($process.ExitCode -ne 0) { throw "gh failed (exit $($process.ExitCode))" }
-        return $output.GetAwaiter().GetResult().Trim()
-    } finally { $process.Dispose() }
-}
-
-function Get-GithubLatestTag {
-    param([string]$Repo)
-    try {
-        $null = Invoke-Gh @('auth', 'status', '--active', '--hostname', 'github.com')
-        $tag = Invoke-Gh @('api', '--hostname', 'github.com', "repos/$Repo/releases/latest", '--jq', '.tag_name')
-        if ($tag -cmatch '^v?[0-9][0-9A-Za-z._+-]*$') { return $tag }
-    } catch { Write-Verbose $_ }
-    Write-Phase 'github' 'authenticated gh release lookup failed'
-    return $null
-}
-
-function Invoke-GithubReleaseDownload {
-    param([string]$Repo, [string]$Tag, [string]$Asset, [string]$Destination)
-    $null = Invoke-Gh @('release', 'download', $Tag, '--repo', "github.com/$Repo", '--pattern', $Asset, '--output', $Destination) -TimeoutMilliseconds -1
-    if (-not (Get-Item -LiteralPath $Destination -ErrorAction Stop).Length) { throw "Empty release asset: $Asset" }
-}
-
-function Install-Singbox {
-    foreach ($d in $RuntimeDir, $SingboxDir) {
-        if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
-    }
-    $sentinel = Join-Path $SingboxDir '.version'
-    $current  = if (Test-Path $sentinel) { (Get-Content $sentinel -Raw).Trim() } else { '' }
-
-    $tag = Get-GithubLatestTag -Repo $SingboxRepo
-
-    if (-not $tag) {
-        if (Test-Path -LiteralPath $SingboxExe -PathType Leaf) {
-            Write-Phase 'install_singbox' 'GitHub release lookup failed; using the local binary'
-            return
-        }
-        Write-Error 'github unreachable and no local binary'; exit 1
-    }
-    $resolved = $tag -creplace '^v', ''
-
-    if ((Test-Path $SingboxExe) -and $current -eq $resolved) {
-        Write-Phase 'install_singbox' "up to date ($resolved)"
-        return
-    }
-
-    if ($current) {
-        Write-Phase 'install_singbox' "updating $current -> $resolved"
-    } else {
-        Write-Phase 'install_singbox' "installing $resolved"
-    }
-
-    $asset = "sing-box-$resolved-windows-amd64.zip"
-    $stage = Join-Path $RuntimeDir ".sing-box-$([guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Path $stage | Out-Null
-    try {
-        $zipPath = Join-Path $stage $asset
-        $installSource = Join-Path $stage 'extracted'
-        try {
-            Write-Phase 'install_singbox' "downloading $asset"
-            Invoke-GithubReleaseDownload -Repo $SingboxRepo -Tag $tag -Asset $asset -Destination $zipPath
-            Expand-Archive -LiteralPath $zipPath -DestinationPath $installSource -ErrorAction Stop
-            $nested = Join-Path $installSource "sing-box-$resolved-windows-amd64"
-            if (Test-Path (Join-Path $nested 'sing-box.exe')) { $installSource = $nested }
-            $binary = Join-Path $installSource 'sing-box.exe'
-            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'sing-box.exe missing after extract' }
-        } catch {
-            if (-not (Test-Path -LiteralPath $SingboxExe -PathType Leaf)) { throw }
-            Write-Phase 'install_singbox' 'sing-box download or extraction failed; using the local binary'
-            return
-        }
-        try {
-            [System.IO.File]::Move($binary, $SingboxExe, $true)
-        } catch [System.IO.IOException] {
-            throw 'Could not replace sing-box.exe. If the proxy is running, use make restart to update it.'
-        }
-        Set-Content -LiteralPath $sentinel -Value $resolved -NoNewline
-    } finally {
-        Remove-Item -LiteralPath $stage -Recurse -Force
-    }
+function Install-ProxyRuntime {
+    param([Parameter(Mandatory)][string]$Destination)
+    $mode = if ($env:PROXIES_CFG_MODE) { $env:PROXIES_CFG_MODE } else { Get-ProxyMode }
+    $arguments = @('shared/releases.py', $RuntimeDir, '--install', 'windows-amd64', '--destination', $Destination)
+    if ($mode -ne 'normal') { $arguments += '--skip-geodata' }
+    Invoke-Python $arguments
 }
 
 function Build-SingboxConfig {
+    param([string]$Binary = $SingboxExe, [string]$Destination = $SingboxConfig)
     if (-not (Test-Path $RuntimeDir)) { New-Item -ItemType Directory -Path $RuntimeDir | Out-Null }
     $json = (& "$PSScriptRoot\generate_config.ps1") -join "`n"
     if ($LASTEXITCODE -ne 0) { throw 'Config generation failed.' }
     $temporary = "$SingboxConfig.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         [System.IO.File]::WriteAllText($temporary, $json, [System.Text.UTF8Encoding]::new($false))
-        & $SingboxExe check -c $temporary
+        & $Binary check -c $temporary
         if ($LASTEXITCODE -ne 0) { throw 'Generated sing-box config is invalid.' }
-        [System.IO.File]::Move($temporary, $SingboxConfig, $true)
+        [System.IO.File]::Move($temporary, $Destination, $true)
     } finally {
         if (Test-Path $temporary) { Remove-Item $temporary -Force }
     }
 }
 
-function Restart-Proxy {
-    Build-SingboxConfig
-    $task = Get-ScheduledTask -TaskName $TaskNameSingbox
-    if ($task.State -eq 'Running') { Stop-ScheduledTask -InputObject $task }
+function Stop-ProxyTask {
+    $task = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction Stop
+    if ($task.State -ne 'Running') { return }
+    Stop-ScheduledTask -InputObject $task -ErrorAction Stop
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction Stop).State -eq 'Running') {
+        if ((Get-Date) -ge $deadline) { throw 'Proxy task did not stop.' }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+function Start-ProxyTask {
     Start-ScheduledTask -TaskName $TaskNameSingbox
+    $restarts = 0
+    for ($i = 0; $i -lt 60; $i++) {
+        $task = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction Stop
+        $adapter = Get-NetAdapter -Name $TunAdapterName -ErrorAction SilentlyContinue
+        if ($task.State -eq 'Running' -and $adapter -and $adapter.Status -eq 'Up') {
+            Clear-DnsClientCache -ErrorAction Stop
+            return $adapter
+        }
+        if ($task.State -ne 'Running' -and $restarts -lt 2) {
+            $restarts++
+            Start-ScheduledTask -TaskName $TaskNameSingbox
+        }
+        Start-Sleep -Seconds 1
+    }
+    throw 'Proxy task and TUN adapter not ready within 60s'
+}
+
+function Restart-Proxy {
+    param([switch]$Update, [scriptblock]$RegisterTasks)
+    $stage = Join-Path $RuntimeDir ".restart-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    $keepBackup = $false
+    try {
+        if ($Update -or $RegisterTasks) { Install-ProxyRuntime -Destination $stage | Out-Host }
+        $binary = Join-Path $stage 'sing-box.exe'
+        $files = @($SingboxConfig)
+        if (Test-Path -LiteralPath $binary) {
+            $files += $SingboxExe, (Join-Path $SingboxDir '.version')
+        } else { $binary = $SingboxExe }
+        Build-SingboxConfig -Binary $binary -Destination (Join-Path $stage 'config.json') | Out-Host
+        $replaced = @()
+        $createdTasks = @()
+        $previous = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction SilentlyContinue
+        if (-not $previous -and -not $RegisterTasks) { throw 'Proxy task not installed. Run make setup.' }
+        try {
+            if ($previous) { Stop-ProxyTask }
+            foreach ($file in $files) {
+                $name = [IO.Path]::GetFileName($file)
+                $candidate = Join-Path $stage $name
+                if (Test-Path -LiteralPath $file) {
+                    [IO.File]::Replace($candidate, $file, (Join-Path $stage "old-$name"))
+                } else {
+                    [IO.File]::Move($candidate, $file)
+                }
+                $replaced += $file
+            }
+            if ($RegisterTasks) {
+                $existing = @(Get-ScheduledTask -TaskName $TaskNameSingbox, $TaskNameGeodata -ErrorAction SilentlyContinue |
+                    Select-Object -ExpandProperty TaskName)
+                & $RegisterTasks | ForEach-Object {
+                    if ($_.TaskName -notin $existing) { $createdTasks += $_ }
+                }
+            }
+            Start-ProxyTask
+        } catch {
+            $keepBackup = $true
+            Write-Warning 'Activation failed; restoring the previous proxy.'
+            if ($previous -or (Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction SilentlyContinue)) {
+                Stop-ProxyTask
+            }
+            foreach ($task in $createdTasks) {
+                Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
+            }
+            foreach ($file in $replaced) {
+                $old = Join-Path $stage "old-$([IO.Path]::GetFileName($file))"
+                if (Test-Path -LiteralPath $old) { [IO.File]::Move($old, $file, $true) }
+                else { Remove-Item -LiteralPath $file -Force }
+            }
+            $keepBackup = $false
+            if ($previous -and $previous.State -eq 'Running') { $null = Start-ProxyTask }
+            throw
+        }
+    } finally {
+        if ($keepBackup) { Write-Warning "Recovery files retained at $stage" }
+        else { Remove-Item -LiteralPath $stage -Recurse -Force }
+    }
 }
 
 function Edit-Route {
     param([string]$Operation, [string]$Value, [string]$Proxy)
     if (-not (Test-Path $ProxiesConf)) { throw "$ProxiesConf not found" }
     Invoke-GitPullIfClean
+    $original = (Get-FileHash -LiteralPath $ProxiesConf).Hash
     $geosite = $Operation -eq 'add-geosite'
     if ([string]::IsNullOrWhiteSpace($Value)) {
         $Value = if ($geosite) { Read-Host 'Enter geosite (e.g. booking)' } else { Read-Host 'Enter domain (e.g. example.com)' }
     }
-    if (-not $geosite) { $Value = ($Value -replace '^domain:', '' -replace '^https?://', '' -split '/')[0] }
     $editor = Join-Path $RepoRoot 'shared/proxies_conf.py'
     $edit = @($editor, $Operation)
     if ($Operation -ne 'remove-domain') {
@@ -222,12 +211,47 @@ function Edit-Route {
         }
         $edit += $Proxy
         if ($geosite) {
-            Invoke-Python @((Join-Path $RepoRoot 'shared/extract_rule_sets.py'), (Join-Path $GeodataDir 'sing-box.zip'), $RuleSetDir, $ProxiesConf, "--geosite=$Value")
+            Invoke-Python @((Join-Path $RepoRoot 'shared/extract_rule_sets.py'), (Join-Path $GeodataDir 'sing-box.zip'), $RuleSetDir, $ProxiesConf, '--binary', $SingboxExe, "--geosite=$Value")
         }
     }
-    Invoke-Python ($edit + @($Value, $ProxiesConf))
+    $stage = Join-Path $RepoRoot ".route.$([guid]::NewGuid().ToString('N'))"
+    $backup = Join-Path $stage 'proxies.conf'
+    $candidate = Join-Path $stage 'candidate'
+    $keepBackup = $false
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    try {
+        [IO.File]::Copy($ProxiesConf, $candidate)
+        if ($original -ne (Get-FileHash -LiteralPath $candidate).Hash) {
+            throw 'Routing changed during the edit.'
+        }
+        Invoke-Python ($edit + @($Value, $candidate))
+        $edited = (Get-FileHash -LiteralPath $candidate).Hash
+        if ($edited -eq $original) { return }
+        if ($original -ne (Get-FileHash -LiteralPath $ProxiesConf).Hash) {
+            throw 'Routing changed during the edit.'
+        }
+        $activated = $false
+        try {
+            [IO.File]::Replace($candidate, $ProxiesConf, $backup)
+            $null = Restart-Proxy
+            $activated = $true
+            if ($edited -ne (Get-FileHash -LiteralPath $ProxiesConf).Hash) {
+                throw 'Routing changed during restart; skipping auto-commit.'
+            }
+        } finally {
+            if (-not $activated -and (Test-Path -LiteralPath $backup)) {
+                $keepBackup = $true
+                if ($edited -eq (Get-FileHash -LiteralPath $ProxiesConf).Hash) {
+                    [IO.File]::Move($backup, $ProxiesConf, $true)
+                    $keepBackup = $false
+                }
+            }
+        }
+    } finally {
+        if ($keepBackup) { Write-Warning "Routing backup retained at $backup" }
+        else { Remove-Item -LiteralPath $stage -Recurse -Force }
+    }
     Invoke-GitCommitAndPush "chore(routing): $Operation"
-    Restart-Proxy
 }
 
 function Invoke-GitPullIfClean {
@@ -286,7 +310,8 @@ function Test-Outbound {
     param([string]$Url)
     try {
         $response = & curl.exe -4 -fsS --max-time 15 $Url
-        if ($LASTEXITCODE -eq 0) { return ($response -join "`n").Trim() }
+        $ip = ($response -join "`n").Trim()
+        if ($LASTEXITCODE -eq 0 -and $ip -match '^\d+\.\d+\.\d+\.\d+$' -and [ipaddress]$ip) { return $ip }
         return $null
     } catch {
         return $null

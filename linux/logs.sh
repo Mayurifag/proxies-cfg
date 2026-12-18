@@ -1,5 +1,6 @@
 #!/bin/bash
+set -euo pipefail
 cd "$(dirname "$0")/.."
 source linux/common.sh
 assert_root "$@"
-exec journalctl -u "$SERVICE_NAME" -f
+exec tail -F "$SINGBOX_LOG"

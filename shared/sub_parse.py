@@ -18,6 +18,7 @@ Hard-aborts on fetch error, decode error, or unknown scheme.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import sys
@@ -43,7 +44,7 @@ def fetch_uris(sub_url: str) -> list[str]:
     if not uris:
         try:
             decoded = base64.b64decode(body).decode("utf-8", errors="strict")
-        except UnicodeDecodeError, ValueError:
+        except ValueError:
             decoded = ""
         uris = _proxy_uris(decoded)
     if uris:
@@ -70,6 +71,9 @@ def _vless_transport(query: dict, sni: str) -> dict | None:
         }
     if query.get("type") == "grpc":
         return {"type": "grpc", "service_name": query.get("serviceName", "")}
+    if query.get("type", "tcp") not in {"raw", "tcp"}:
+        msg = "unsupported VLESS transport"
+        raise ValueError(msg)
     return None
 
 
@@ -91,7 +95,10 @@ def parse_uri(uri: str, tag: str) -> dict:
         raise RuntimeError(msg)
     parsed = urllib.parse.urlparse(uri)
     query = {k: vs[0] for k, vs in urllib.parse.parse_qs(parsed.query).items()}
-    host = parsed.hostname or ""
+    host = parsed.hostname
+    if not host or not parsed.username or parsed.port == 0:
+        msg = "invalid proxy endpoint or credentials"
+        raise ValueError(msg)
     out = {
         "type": scheme,
         "tag": tag,
@@ -103,14 +110,24 @@ def parse_uri(uri: str, tag: str) -> dict:
     if ech := query.get("ech"):
         tls["ech"] = {"enabled": True, "config": [_ech_to_pem(ech)]}
     if scheme == "hysteria2":
-        out["password"] = urllib.parse.unquote(parsed.username or "")
+        out["password"] = urllib.parse.unquote(parsed.netloc.rsplit("@", 1)[0])
         out["tls"] = tls
         tls["alpn"] = query.get("alpn", "h3").split(",")
         if obfs := query.get("obfs"):
             out["obfs"] = {"type": obfs, "password": query.get("obfs-password", "")}
         return out
-    out["uuid"] = parsed.username or ""
-    if transport := _vless_transport(query, sni):
+    out["uuid"] = urllib.parse.unquote(parsed.username)
+    return _vless(out, query, tls)
+
+
+def _vless(out: dict, query: dict, tls: dict) -> dict:
+    if query.get("security", "none") not in {"none", "tls", "reality"}:
+        msg = "unsupported VLESS security"
+        raise ValueError(msg)
+    for key in ("flow", "encryption"):
+        if query.get(key):
+            out[key] = query[key]
+    if transport := _vless_transport(query, tls["server_name"]):
         out["transport"] = transport
     if query.get("security") in {"tls", "reality"}:
         out["tls"] = tls
@@ -130,14 +147,11 @@ def parse_uri(uri: str, tag: str) -> dict:
 
 def travel_tcp(uris: list[str], tag: str) -> dict:
     for uri in uris:
-        if uri.lower().startswith("vless://"):
-            outbound = parse_uri(uri, tag)
-            if (
-                outbound["server"]
-                and outbound.get("tls", {}).get("reality")
-                and outbound.get("transport", {}).get("type") == "xhttp"
-            ):
-                return outbound
+        if not uri.lower().startswith("vless://"):
+            continue
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(uri).query)
+        if query.get("security") == ["reality"] and query.get("type") == ["xhttp"]:
+            return parse_uri(uri, tag)
     msg = "travel-tcp requires VLESS Reality + XHTTP"
     raise SystemExit(msg)
 
@@ -167,11 +181,16 @@ def select_outbound(
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    try:
+        _, sub_url, tag = sys.argv
+    except ValueError:
         print(__doc__, file=sys.stderr)
         return 2
-    sub_url, tag = sys.argv[1], sys.argv[2]
-    print(json.dumps(parse_uri(fetch_uris(sub_url)[0], tag), indent=2))
+    try:
+        outbound = select_outbound(fetch_uris(sub_url), tag)
+    except (http.client.HTTPException, OSError, RuntimeError, ValueError) as exc:
+        sys.exit(f"Could not fetch or parse subscription ({type(exc).__name__})")
+    print(json.dumps(outbound, indent=2))
     return 0
 
 

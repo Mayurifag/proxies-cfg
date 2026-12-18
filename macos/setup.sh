@@ -25,7 +25,14 @@ Path(dst).write_text(
 PY
 }
 
-prepare_runtime
+if [[ ${1:-} == -Restart && -f "$SINGBOX_CONFIG" && -x "$SINGBOX_BIN" ]] &&
+	launchctl print system/com.proxies-cfg.singbox >/dev/null 2>&1; then
+	restart_proxy -Restart
+	prefetch
+	exit 0
+fi
+
+activate_proxy -Setup
 
 phase 'install LaunchDaemons'
 REPO_ROOT_ABS="$(pwd)"
@@ -43,14 +50,7 @@ for label in "${LABELS[@]}"; do
 done
 
 phase 'wait for utun'
-deadline=$(($(date +%s) + 15))
-utun=""
-while (($(date +%s) < deadline)); do
-	utun=$(find_proxy_utun)
-	[[ -n "$utun" ]] && break
-	sleep 1
-done
-[[ -n "$utun" ]] || {
+utun=$(wait_for_tun) || {
 	ifconfig >&2
 	launchctl print system/com.proxies-cfg.singbox 2>&1 | head -40 >&2
 	echo "FAIL: TUN $TUN_INET not up in 15s" >&2
@@ -59,37 +59,7 @@ done
 phase "TUN: $utun"
 
 phase 'sync DNS resolver overrides'
-domains=$(
-	uv run --quiet python - <<'PY'
-import sys
-
-sys.path.insert(0, "shared")
-from proxies_conf import load
-
-domains = {
-    domain
-    for tag, kinds in load("proxies.conf").items()
-    if tag != "direct"
-    for domain in kinds.get("domains", [])
-}
-print("\n".join(sorted(domains)))
-PY
-)
-mkdir -p "$RESOLVER_DIR"
-for resolver in "$RESOLVER_DIR"/*; do
-	if is_proxy_resolver "$resolver" && ! grep -Fxq -- "${resolver##*/}" <<<"$domains"; then
-		rm -f "$resolver"
-	fi
-done
-while IFS= read -r domain; do
-	[[ -n "$domain" ]] || continue
-	resolver="$RESOLVER_DIR/$domain"
-	if [[ -e "$resolver" || -L "$resolver" ]] && ! is_proxy_resolver "$resolver"; then
-		phase "  warn: $resolver exists; leaving unchanged"
-		continue
-	fi
-	printf '# proxies-cfg\nnameserver %s\n' "$TUN_INET" >"$resolver"
-done <<<"$domains"
+sync_resolvers
 
 deadline=$(($(date +%s) + 10))
 while (($(date +%s) < deadline)); do
@@ -101,8 +71,6 @@ phase 'flush DNS'
 flush_dns_cache
 
 phase 'prefetch'
-for url in "${ALL_TEST_URLS[@]}"; do
-	curl -sS --max-time 10 -o /dev/null "$url" && phase "  prefetch ok: $url" || phase "  prefetch warn: $url"
-done
+prefetch
 
 echo "Setup complete. utun=$utun  pid=$(launchctl print system/com.proxies-cfg.singbox | awk '/pid =/ {print $3; exit}')"

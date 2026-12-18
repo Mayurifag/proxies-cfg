@@ -35,7 +35,7 @@ class ProxiesConfTest(unittest.TestCase):
             with redirect_stdout(StringIO()):
                 assert (
                     proxies_conf.main(
-                        ["editor", "remove-domain", "example.com", str(path)]
+                        ["editor", "remove-domain", "https://EXAMPLE.com./", str(path)]
                     )
                     == 0
                 )

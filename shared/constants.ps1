@@ -1,9 +1,5 @@
 # Cross-platform constants. Dot-sourced.
 
-$SingboxRepo    = 'shtorm-7/sing-box-extended'
-
-$GeodataRepo = 'runetfreedom/russia-v2ray-rules-dat'
-
 $DirectTestUrl  = 'https://checkip.amazonaws.com'
 $ProxyItTestUrl = 'https://api.ipify.org'
 $ProxyItHttp3TestUrl = 'https://meduza.io/cdn-cgi/trace'

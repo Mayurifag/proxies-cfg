@@ -41,6 +41,10 @@ def rotate(path: Path) -> None:
     print(f"Rotated {path.name}; retained at most {BACKUPS} archives of {LIMIT} bytes")
 
 
-if __name__ == "__main__":
-    for log in Path(sys.argv[1]).glob("*.log"):
+def rotate_logs(runtime: Path) -> None:
+    for log in runtime.glob("*.log"):
         rotate(log)
+
+
+if __name__ == "__main__":
+    rotate_logs(Path(sys.argv[1]))

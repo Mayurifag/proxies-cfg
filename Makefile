@@ -23,8 +23,10 @@ generate-config:
 
 setup normal: export PROXIES_CFG_MODE := normal
 travel-tcp travel-udp: export PROXIES_CFG_MODE = $@
-restart: teardown
-setup normal travel-tcp travel-udp restart:
+restart normal travel-tcp travel-udp:
+	$(call run,setup) -Restart
+
+setup:
 	$(call run,setup)
 
 linux-firewall:

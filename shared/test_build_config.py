@@ -1,8 +1,9 @@
-# ruff: noqa: INP001, S101, SLF001
+# ruff: noqa: INP001, S101
 
 from __future__ import annotations
 
 import base64
+import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -10,6 +11,8 @@ from threading import Barrier
 from unittest.mock import patch
 
 import build_config
+import outbounds
+import sub_parse
 
 PRIVATE_DOMAINS = {
     "homelab_domains": ["home.example"],
@@ -21,11 +24,9 @@ class BuildConfigTest(unittest.TestCase):
     def test_subscription_errors_do_not_expose_response(self) -> None:
         response = BytesIO(base64.b64encode(b"password=example-test-secret"))
         error = None
-        with patch.object(
-            build_config.sub_parse.urllib.request, "urlopen", return_value=response
-        ):
+        with patch.object(sub_parse.urllib.request, "urlopen", return_value=response):
             try:
-                build_config.sub_parse.fetch_uris("https://example.invalid/sub")
+                sub_parse.fetch_uris("https://example.invalid/sub")
             except RuntimeError as exc:
                 error = exc
         assert error is not None
@@ -34,16 +35,14 @@ class BuildConfigTest(unittest.TestCase):
     def test_unsupported_uri_errors_do_not_expose_credentials(self) -> None:
         error = None
         try:
-            build_config.sub_parse.parse_uri(
-                "unsupported://example-test-secret@host", "test"
-            )
+            sub_parse.parse_uri("unsupported://example-test-secret@host", "test")
         except RuntimeError as exc:
             error = exc
         assert error is not None
         assert str(error) == "unsupported proxy URI scheme"
 
     def test_vless_reality_enables_x25519mlkem768(self) -> None:
-        outbound = build_config.sub_parse.parse_uri(
+        outbound = sub_parse.parse_uri(
             "vless://00000000-0000-0000-0000-000000000000@proxy.example:443"
             "?security=reality&sni=example.com&fp=chrome&pbk=public-key"
             "&sid=12345678&type=xhttp&path=%2Ftest",
@@ -57,17 +56,17 @@ class BuildConfigTest(unittest.TestCase):
             b"vless://id@tcp.example:443\nhysteria2://password@udp.example:443\n"
         )
         with patch.object(
-            build_config.sub_parse.urllib.request,
+            sub_parse.urllib.request,
             "urlopen",
             return_value=BytesIO(body),
         ):
-            uris = build_config.sub_parse.fetch_uris("https://example.invalid/sub")
-        outbound = build_config.sub_parse.select_outbound(uris, "test", "hysteria2")
+            uris = sub_parse.fetch_uris("https://example.invalid/sub")
+        outbound = sub_parse.select_outbound(uris, "test", "hysteria2")
         assert outbound["type"] == "hysteria2"
         assert outbound["server"] == "udp.example"
 
         with self.assertRaises(RuntimeError) as raised:  # noqa: PT027
-            build_config.sub_parse.select_outbound(uris, "test", "trojan")
+            sub_parse.select_outbound(uris, "test", "trojan")
 
         assert str(raised.exception) == (
             "requested proxy protocol not found in subscription"
@@ -79,7 +78,7 @@ class BuildConfigTest(unittest.TestCase):
             "hysteria2://password@proxy.example:443",
         ]
 
-        outbound = build_config.sub_parse.select_outbound(
+        outbound = sub_parse.select_outbound(
             uris,
             "test",
             "hysteria2",
@@ -89,17 +88,34 @@ class BuildConfigTest(unittest.TestCase):
         assert outbound["server"] == "proxy.example"
 
     def test_config_builder_redacts_malformed_outbound_values(self) -> None:
-        uri = "vless://unused@proxy.example:invalid-test-value"
-        error = None
-        try:
-            build_config._proxy({"uri": uri}, "test")
-        except SystemExit as exc:
-            error = exc
-        assert error is not None
-        assert (
-            error.code == "Could not fetch or parse the outbound for test (ValueError)"
+        for uri in (
+            "vless://unused@proxy.example:invalid-test-value",
+            "vless://unused@",
+            "vless://192.0.2.1",
+            "hysteria2://unused@192.0.2.1:0",
+            "vless://unused@192.0.2.1?security=typo",
+            "vless://unused@192.0.2.1?type=typo",
+        ):
+            with (
+                self.subTest(uri=uri),
+                patch.object(build_config, "load", return_value={"proxy_ru": {}}),
+            ):
+                error = None
+                try:
+                    build_config.build("unused", {"proxy_ru": {"uri": uri}}, "/rules")
+                except SystemExit as exc:
+                    error = exc
+                assert error is not None
+                assert str(error) == (
+                    "Could not fetch or parse the outbound for proxy_ru (ValueError)"
+                )
+                assert error.__suppress_context__
+
+    def test_vless_preserves_vision_flow(self) -> None:
+        outbound = sub_parse.parse_uri(
+            "vless://id@192.0.2.1?security=tls&flow=xtls-rprx-vision", "test"
         )
-        assert error.__suppress_context__
+        assert outbound["flow"] == "xtls-rprx-vision"
 
     def test_geodata_uses_binary_rule_sets(self) -> None:
         proxies = {"direct": {"geosites": ["example"], "geoips": ["xx"]}}
@@ -123,10 +139,8 @@ class BuildConfigTest(unittest.TestCase):
 
     def test_endpoint_resolution_uses_real_dns_while_fake_ip_is_active(self) -> None:
         response = BytesIO(b'{"Status":0,"Answer":[{"type":1,"data":"192.0.2.10"}]}')
-        with patch.object(
-            build_config.urllib.request, "urlopen", return_value=response
-        ):
-            assert build_config._resolve_ipv4("proxy.example") == ["192.0.2.10"]
+        with patch.object(outbounds.urllib.request, "urlopen", return_value=response):
+            assert outbounds.resolve_ipv4("proxy.example") == ["192.0.2.10"]
 
     def test_fakeip_mappings_persist_in_runtime_directory(self) -> None:
         with patch.object(build_config, "load", return_value={"direct": {}}):
@@ -142,7 +156,7 @@ class BuildConfigTest(unittest.TestCase):
         proxies = {"direct": {}, "proxy_it": {}}
         secrets = {"proxy_it": "https://example.invalid/sub"}
 
-        assert build_config._missing_outbounds(proxies, secrets) == ["proxy_it"]
+        assert outbounds.missing_outbounds(proxies, secrets) == ["proxy_it"]
 
     def test_independent_subscriptions_overlap_without_reordering_outbounds(
         self,
@@ -157,8 +171,8 @@ class BuildConfigTest(unittest.TestCase):
 
         with (
             patch.object(build_config, "load", return_value=proxies),
-            patch.object(build_config, "_resolve_ipv4", return_value=["192.0.2.1"]),
-            patch.object(build_config.sub_parse, "fetch_uris", side_effect=fetch),
+            patch.object(outbounds, "resolve_ipv4", return_value=["192.0.2.1"]),
+            patch.object(sub_parse, "fetch_uris", side_effect=fetch),
         ):
             config = build_config.build("unused", secrets, "/runtime/rule-sets")
 
@@ -182,9 +196,7 @@ class BuildConfigTest(unittest.TestCase):
         error = None
         with (
             patch.object(build_config, "load", return_value=proxies),
-            patch.object(
-                build_config.sub_parse, "fetch_uris", side_effect=OSError
-            ) as fetch,
+            patch.object(sub_parse, "fetch_uris", side_effect=OSError) as fetch,
         ):
             try:
                 build_config.build("unused", secrets, "/runtime/rule-sets")
@@ -193,6 +205,27 @@ class BuildConfigTest(unittest.TestCase):
         assert error is not None
         assert "outbound for proxy_it" in str(error)
         fetch.assert_called_once_with("https://panel.example/a")
+
+    def test_shared_subscription_is_fetched_once_per_build(self) -> None:
+        proxies = {"proxy_it": {}, "proxy_ru": {}}
+        url = "https://192.0.2.1/sub"
+        secrets = {tag: {"sub_url": url} for tag in proxies}
+        with (
+            patch.object(build_config, "load", return_value=proxies),
+            patch.object(sub_parse, "fetch_uris") as fetch,
+        ):
+            for server in ("192.0.2.2", "192.0.2.3"):
+                fetch.reset_mock()
+                fetch.return_value = [
+                    f"hysteria2://password@{server}",
+                    f"vless://id@{server}",
+                ]
+                config = build_config.build("unused", secrets, "/runtime/rule-sets")
+                fetch.assert_called_once_with(url)
+                italy, russia = config["outbounds"][1:]
+                assert italy["type"] == "vless"
+                assert russia["type"] == "hysteria2"
+                assert italy["server"] == russia["server"] == server
 
     def test_travel_udp_routes_everything_except_endpoints_via_hysteria2(
         self,
@@ -219,7 +252,7 @@ class BuildConfigTest(unittest.TestCase):
         with (
             patch.object(build_config, "load", return_value=proxies),
             patch.object(
-                build_config.sub_parse.urllib.request,
+                sub_parse.urllib.request,
                 "urlopen",
                 return_value=BytesIO(body),
             ) as subscription,
@@ -256,9 +289,8 @@ class BuildConfigTest(unittest.TestCase):
         ]
         servers = {server["tag"]: server for server in config["dns"]["servers"]}
         assert servers["bootstrap"]["type"] == "local"
-        assert servers["doh-cf"]["detour"] == "proxy_it"
+        assert set(servers) == {"fakeip", "bootstrap", "doh-google"}
         assert servers["doh-google"]["detour"] == "proxy_it"
-        assert "local" not in servers
         assert config["outbounds"][1]["domain_resolver"] == {
             "server": "bootstrap",
             "strategy": "prefer_ipv4",
@@ -278,7 +310,7 @@ class BuildConfigTest(unittest.TestCase):
         with (
             patch.object(build_config, "load", return_value={"proxy_it": {}}),
             patch.object(
-                build_config.sub_parse.urllib.request,
+                sub_parse.urllib.request,
                 "urlopen",
                 return_value=BytesIO(body),
             ),
@@ -300,12 +332,11 @@ class BuildConfigTest(unittest.TestCase):
         secrets = {"proxy_it": {"sub_url": "https://panel.example/sub"}}
         with (
             patch.object(build_config, "load", return_value=proxies),
-            patch.object(build_config, "_resolve_ipv4", return_value=["192.0.2.10"]),
             patch.object(
-                build_config.sub_parse,
+                sub_parse,
                 "fetch_uris",
                 return_value=[
-                    "vless://id@wrong.example:443",
+                    "vless://id@wrong.example:443?security=reality&type=httpupgrade",
                     "vless://id@proxy.example:443?security=reality&type=xhttp",
                 ],
             ),
@@ -321,18 +352,25 @@ class BuildConfigTest(unittest.TestCase):
         assert config["route"]["final"] == "proxy_it"
         assert config["outbounds"][1]["type"] == "vless"
 
-    def test_travel_inline_uri_does_not_bypass_unused_panel(self) -> None:
+    def test_inline_uri_does_not_bypass_unused_panel(self) -> None:
         entry = {
             "uri": "vless://id@192.0.2.1?security=reality&type=xhttp",
             "sub_url": "https://192.0.2.2/sub",
         }
-        with patch.object(build_config, "load", return_value={"proxy_it": {}}):
-            config = build_config.build(
-                "unused", {"proxy_it": entry}, "/runtime/rule-sets", mode="travel-tcp"
-            )
-        assert config["route"]["rules"][2:] == [
-            {"ip_cidr": ["192.0.2.1"], "outbound": "direct"}
-        ]
+        for mode in ("travel-tcp", "normal"):
+            with (
+                self.subTest(mode=mode),
+                patch.object(build_config, "load", return_value={"proxy_it": {}}),
+            ):
+                config = build_config.build(
+                    "unused", {"proxy_it": entry}, "/runtime/rule-sets", mode=mode
+                )
+                rules = config["route"]["rules"][2:]
+                bypass = {"ip_cidr": ["192.0.2.1"], "outbound": "direct"}
+                if mode == "travel-tcp":
+                    assert rules == [bypass]
+                else:
+                    assert [r for r in rules if "outbound" in r] == [bypass, bypass]
 
     def test_invalid_mode_is_rejected_before_fetching(self) -> None:
         with self.assertRaises(SystemExit) as raised:  # noqa: PT027
@@ -340,23 +378,29 @@ class BuildConfigTest(unittest.TestCase):
 
         assert str(raised.exception) == "invalid proxy mode: automatic"
 
-    def test_specific_proxy_domain_precedes_direct_parent(self) -> None:
-        proxies = {
-            "direct": {"domains": ["example.test"]},
-            "proxy_it": {"domains": ["proxy.example.test"]},
-        }
+    def test_normal_routing_priority_before_and_after_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "proxies.conf"
+            path.write_text(
+                "[direct.domains]\nexample.org\n"
+                "[proxy_ru.domains]\nProxy.Example.ORG.\n"
+                "[proxy_ru.geosites]\ntld-ru\n"
+                "[proxy_ru.geoips]\nru\n"
+                "[proxy_ru.ip_versions]\n6\n"
+            )
+            secrets = {"proxy_ru": {"uri": "hysteria2://unused@192.0.2.1"}}
+            config = build_config.build(str(path), secrets, directory)
 
-        rules = build_config._route_rules(proxies)
-
-        assert rules[:2] == [
-            {
-                "domain_suffix": ["proxy.example.test"],
-                "outbound": "proxy_it",
-            },
-            {
-                "domain_suffix": ["example.test"],
-                "outbound": "direct",
-            },
+        bypass = {"ip_cidr": ["192.0.2.1"], "outbound": "direct"}
+        assert config["route"]["rules"][2:] == [
+            bypass,
+            {"domain_suffix": ["proxy.example.org"], "outbound": "proxy_ru"},
+            {"domain_suffix": ["example.org"], "outbound": "direct", "ip_version": 4},
+            {"rule_set": ["geosite-tld-ru"], "outbound": "proxy_ru"},
+            {"action": "resolve", "server": "doh-google", "strategy": "prefer_ipv4"},
+            bypass,
+            {"ip_version": 6, "outbound": "proxy_ru"},
+            {"rule_set": ["geoip-ru"], "outbound": "proxy_ru"},
         ]
 
     def test_dns_uses_fake_ipv4_and_passes_public_aaaa_to_doh(self) -> None:
@@ -368,30 +412,6 @@ class BuildConfigTest(unittest.TestCase):
         ]
         servers = {server["tag"]: server for server in dns["servers"]}
         assert servers[dns["final"]]["type"] == "https"
-
-    def test_geosite_precedes_resolution_and_geoip_follows_it(self) -> None:
-        proxies = {
-            "direct": {},
-            "proxy_ru": {"geosites": ["tld-ru"], "geoips": ["ru"]},
-        }
-
-        rules = build_config._route_rules(proxies)
-
-        assert rules == [
-            {"rule_set": ["geosite-tld-ru"], "outbound": "proxy_ru"},
-            {"action": "resolve", "server": "doh-google", "strategy": "prefer_ipv4"},
-            {"rule_set": ["geoip-ru"], "outbound": "proxy_ru"},
-        ]
-
-    def test_endpoint_bypass_matches_raw_and_resolved_addresses(self) -> None:
-        rules = build_config._route_rules(
-            {"proxy_ru": {"geoips": ["ru"]}}, ["192.0.2.1"]
-        )
-
-        bypass = {"ip_cidr": ["192.0.2.1"], "outbound": "direct"}
-        assert rules[0] == bypass
-        assert rules[-2] == bypass
-        assert rules[-1] == {"rule_set": ["geoip-ru"], "outbound": "proxy_ru"}
 
     def test_local_names_bypass_fake_ip_and_resolve_locally(self) -> None:
         with patch.object(build_config, "load", return_value={"direct": {}}):

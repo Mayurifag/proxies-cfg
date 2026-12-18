@@ -37,49 +37,38 @@ ensure_unlocked() {
 # socket is not reliably available to root.
 [[ $EUID -eq 0 ]] || ensure_unlocked
 
-format_domain() {
-	local d="$1"
-	d="${d#domain:}"
-	d="${d#http://}"
-	d="${d#https://}"
-	echo "${d%%/*}"
-}
-
-read_secret() {
-	local key="$1"
-	[[ -f "$SECRETS_FILE" ]] || {
-		echo "Error: $SECRETS_FILE missing — run 'git-crypt unlock'." >&2
-		exit 1
-	}
-	command -v jq >/dev/null || {
-		echo 'Error: jq required.' >&2
-		exit 1
-	}
-	jq -er --arg k "$key" '.[$k]' "$SECRETS_FILE"
-}
+run_as_root() (
+	set -o pipefail
+	if ! command -v kpxc-cli >/dev/null; then
+		sudo env "PATH=$PATH" "$@"
+		exit $?
+	fi
+	set +ax
+	unset sudo_password
+	sudo_password=$(
+		kpxc-cli show https://sudo.invalid/ -j -p |
+			jq -ser 'if length == 1 and (.[0].password | type == "string" and length > 0)
+			         then .[0].password else error("Expected one KeePassXC sudo entry") end'
+	) || exit "$?"
+	printf '%s\n' "$sudo_password" |
+		sudo -S -k -p '' /bin/bash -c 'exec /usr/bin/env "$@" </dev/null' bash "PATH=$PATH" "$@"
+)
 
 assert_root() {
 	if [[ $EUID -ne 0 ]]; then
-		: "${OS_TAG:?}" "${SUDO_KEY:?}"
-		echo "[$OS_TAG] re-exec under sudo (using $SUDO_KEY from $SECRETS_FILE)" >&2
-		local pw script="$PWD/$OS_TAG/${0##*/}"
-		pw=$(read_secret "$SUDO_KEY") || exit "$?"
-		printf '%s\n' "$pw" | sudo -S -k -p '' env "PATH=$PATH" "PROXIES_CFG_MODE=${PROXIES_CFG_MODE:-}" bash "$script" "$@"
+		run_as_root "PROXIES_CFG_MODE=${PROXIES_CFG_MODE:-}" bash "$PWD/${OS_TAG:?}/${0##*/}" "$@"
 		exit $?
 	fi
 }
 
 elevate_and_run() {
-	: "${SUDO_KEY:?}" "${OS_COMMON:?}"
-	local pw fn
-	fn="$1"
+	local fn="$1"
 	shift
 	[[ "$fn" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || {
 		echo "Error: invalid function name: $fn" >&2
 		exit 1
 	}
-	pw=$(read_secret "$SUDO_KEY") || return "$?"
-	printf '%s\n' "$pw" | sudo -S -k -p '' env "PATH=$PATH" "REPO_ROOT=$PWD" "OS_COMMON=$OS_COMMON" "FUNC=$fn" bash -c 'cd "$REPO_ROOT" && source "$OS_COMMON" && "$FUNC" "$@"' bash "$@"
+	run_as_root "REPO_ROOT=$PWD" "OS_COMMON=${OS_COMMON:?}" "FUNC=$fn" bash -c 'cd "$REPO_ROOT" && source "$OS_COMMON" && "$FUNC" "$@"' bash "$@"
 }
 
 generate_singbox_config() (
@@ -98,7 +87,7 @@ generate_singbox_config() (
 
 refresh_rule_sets() {
 	: "${GEODATA_DIR:?}" "${RULE_SET_DIR:?}"
-	uv run --quiet python shared/extract_rule_sets.py "$GEODATA_DIR/sing-box.zip" "$RULE_SET_DIR" "$PROXIES_CONF" "$@"
+	uv run --quiet python shared/extract_rule_sets.py "$GEODATA_DIR/sing-box.zip" "$RULE_SET_DIR" "$PROXIES_CONF" --binary "$SINGBOX_BIN" "$@"
 }
 
 git_pull_if_clean() {

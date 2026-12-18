@@ -2,24 +2,11 @@
 # Cross-platform constants. Sourced (not executed).
 
 case "$(uname -s)" in
-Linux)
-	OS_TAG=linux
-	SUDO_KEY=sudo_password
-	;;
-Darwin)
-	OS_TAG=macos
-	SUDO_KEY=macos_sudo_password
-	;;
-*)
-	OS_TAG=unknown
-	SUDO_KEY=sudo_password
-	;;
+Linux) OS_TAG=linux ;;
+Darwin) OS_TAG=macos ;;
+*) OS_TAG=unknown ;;
 esac
 OS_COMMON="$OS_TAG/common.sh"
-
-SINGBOX_REPO="shtorm-7/sing-box-extended"
-
-GEODATA_REPO="runetfreedom/russia-v2ray-rules-dat"
 
 DIRECT_TEST_URL="https://checkip.amazonaws.com"
 PROXY_IT_TEST_URL="https://api.ipify.org"

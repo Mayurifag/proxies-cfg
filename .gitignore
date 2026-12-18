@@ -23,6 +23,7 @@ vendor/
 coverage/
 .cache/
 tmp/
+.route.*/
 
 macos/runtime/
 linux/runtime/

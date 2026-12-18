@@ -1,17 +1,17 @@
 #!/bin/bash
 # Cross-platform integration test core. Caller must `cd` to repo root and
-# export: SETUP, TEARDOWN. Optional: CURL_HTTP3, DNS_CHECK_CMD.
+# export: SETUP, TEARDOWN. Optional: CURL_HTTP3.
 set -euo pipefail
 
 source shared/runtime.sh
 
 CURL_HTTP3="${CURL_HTTP3:-curl}"
-DNS_CHECK_CMD="${DNS_CHECK_CMD:-dig +short checkip.amazonaws.com A | head -1}"
 
-check_ip() { curl -4 -s --max-time 10 "$1" | tr -d '[:space:]'; }
-assert_nonempty() {
-	[[ -n "$2" ]] || {
-		echo "FAIL: $1 empty IP" >&2
+check_ip() { curl -4 -fsS --max-time 10 "$1" | tr -d '\r'; }
+assert_ipv4() {
+	local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+	[[ "$2" =~ ^$octet\.$octet\.$octet\.$octet$ ]] || {
+		echo "FAIL: $1 did not return an IPv4 address" >&2
 		exit 1
 	}
 	echo "  $1: $2"
@@ -47,11 +47,12 @@ echo '=== Verify: proxy down ==='
 DIRECT=$(check_ip "$DIRECT_TEST_URL")
 IT=$(check_ip "$PROXY_IT_TEST_URL")
 RU=$(check_ip "$PROXY_RU_TEST_URL")
-assert_nonempty 'direct (checkip.amazonaws.com)' "$DIRECT"
+assert_ipv4 'direct (checkip.amazonaws.com)' "$DIRECT"
 for pair in "it=$IT" "ru=$RU"; do
 	label="${pair%%=*}"
 	ip="${pair#*=}"
-	if [[ -n "$ip" && "$ip" != "$DIRECT" ]]; then
+	assert_ipv4 "$label" "$ip"
+	if [[ "$ip" != "$DIRECT" ]]; then
 		echo "FAIL: $label IP ($ip) != direct ($DIRECT) — proxy still routing" >&2
 		exit 1
 	fi
@@ -77,10 +78,14 @@ echo "=== Verify: $mode exit addresses ==="
 DIRECT=$(check_ip "$DIRECT_TEST_URL")
 IT=$(check_ip "$PROXY_IT_TEST_URL")
 RU=$(check_ip "$PROXY_RU_TEST_URL")
-assert_nonempty 'direct (checkip.amazonaws.com)' "$DIRECT"
-assert_nonempty 'proxy_it (api.ipify.org)' "$IT"
-assert_nonempty 'proxy_ru (ident.me)' "$RU"
+assert_ipv4 'direct (checkip.amazonaws.com)' "$DIRECT"
+assert_ipv4 'proxy_it (api.ipify.org)' "$IT"
+assert_ipv4 'proxy_ru (ident.me)' "$RU"
 if [[ "$mode" == normal ]]; then
+	[[ "$DIRECT" == "$down_ip" ]] || {
+		echo 'FAIL: normal direct exit differs from the proxy-down baseline' >&2
+		exit 1
+	}
 	assert_ne 'direct' "$DIRECT" 'proxy_it' "$IT"
 	assert_ne 'direct' "$DIRECT" 'proxy_ru' "$RU"
 	assert_ne 'proxy_it' "$IT" 'proxy_ru' "$RU"
@@ -95,10 +100,11 @@ fi
 SSH_TEST_CMD=$(jq -er '.ssh_test_command // empty' "$SECRETS_FILE" 2>/dev/null || true)
 if [[ "$mode" == normal && -n "$SSH_TEST_CMD" ]]; then
 	echo '=== Verify: SSH to deploy host (direct routing) ==='
-	if timeout 10 $SSH_TEST_CMD -o BatchMode=yes -o ConnectTimeout=5 true; then
-		echo "  $SSH_TEST_CMD ok"
+	read -r -a ssh_command <<<"$SSH_TEST_CMD"
+	if timeout 10 "${ssh_command[@]}" -o BatchMode=yes -o ConnectTimeout=5 true; then
+		echo '  SSH probe passed'
 	else
-		echo "FAIL: $SSH_TEST_CMD failed (TUN may be eating server IP)" >&2
+		echo 'FAIL: SSH probe failed' >&2
 		exit 1
 	fi
 fi
@@ -107,8 +113,8 @@ echo '=== Verify: QUIC routing ==='
 if "$CURL_HTTP3" --http3 -V >/dev/null 2>&1; then
 	QUIC_IT=$("$CURL_HTTP3" -4 -fsS --http3-only --max-time 15 "$PROXY_IT_HTTP3_TEST_URL" | awk -F= '$1 == "ip" {print $2}')
 	QUIC_RU=$("$CURL_HTTP3" -4 -fsS --http3-only --max-time 15 "$PROXY_RU_TEST_URL" | tr -d '[:space:]')
-	assert_nonempty 'meduza.io HTTP/3' "$QUIC_IT"
-	assert_nonempty 'ident.me QUIC' "$QUIC_RU"
+	assert_ipv4 'meduza.io HTTP/3' "$QUIC_IT"
+	assert_ipv4 'ident.me QUIC' "$QUIC_RU"
 	[[ "$QUIC_IT" == "$IT" ]] || {
 		echo "FAIL: HTTP/3 proxy_it ($QUIC_IT) != TLS ($IT)" >&2
 		exit 1
@@ -138,7 +144,11 @@ if jq -e 'any(.route.rule_set[]; .tag == "geosite-ru-available-only-inside")' "$
 fi
 
 echo '=== Verify: DNS sanity ==='
-RESOLVED=$(eval "$DNS_CHECK_CMD")
+if [[ "$OS_TAG" == macos ]]; then
+	RESOLVED=$(dscacheutil -q host -a name checkip.amazonaws.com | awk '$1 == "ip_address:" && !seen++ {print $2}')
+else
+	RESOLVED=$(dig +short checkip.amazonaws.com A | awk 'NR == 1')
+fi
 [[ -n "$RESOLVED" ]] || {
 	echo "FAIL: DNS sanity check returned empty" >&2
 	exit 1

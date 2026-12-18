@@ -42,9 +42,11 @@ class RotateLogsTest(unittest.TestCase):
     def test_rotation_keeps_three_bounded_tails_and_preserves_active_inode(
         self,
     ) -> None:
+        limit = 64
+        expected_archives = 3
         with (
             tempfile.TemporaryDirectory() as temporary,
-            patch.object(rotate_logs, "LIMIT", 64),
+            patch.object(rotate_logs, "LIMIT", limit),
         ):
             log = Path(temporary) / "singbox.log"
             log.write_text("small\n")
@@ -59,8 +61,8 @@ class RotateLogsTest(unittest.TestCase):
                 assert log.read_bytes() == b""
                 assert log.with_suffix(".log.1").read_text().endswith(f"new-{index}\n")
             archives = list(log.parent.glob("*.log.*"))
-            assert len(archives) == 3
-            assert all(path.stat().st_size <= 64 for path in archives)
+            assert len(archives) == expected_archives
+            assert all(path.stat().st_size <= limit for path in archives)
 
     def test_rotation_retains_aligned_tail_and_oversized_last_line(self) -> None:
         for content, expected in (

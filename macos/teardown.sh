@@ -15,11 +15,7 @@ for label in "${LABELS[@]}"; do
 	rm -f "$LAUNCH_DAEMON_DIR/$label.plist"
 done
 
-for resolver in "$RESOLVER_DIR"/*; do
-	if is_proxy_resolver "$resolver"; then
-		rm -f "$resolver"
-	fi
-done
+remove_stale_resolvers
 
 deadline=$(($(date +%s) + 5))
 while (($(date +%s) < deadline)); do
