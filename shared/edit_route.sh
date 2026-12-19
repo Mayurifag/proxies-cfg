@@ -36,17 +36,20 @@ if [[ "$operation" != remove-domain ]]; then
 		proxy=$("${editor[@]}" select-tag "$stage/candidate" "$proxy")
 	fi
 	args=("$proxy" "$value")
-	if [[ "$operation" == add-geosite ]]; then
-		if [[ $EUID -ne 0 && (! -d "$RULE_SET_DIR" || ! -w "$RULE_SET_DIR") ]]; then
-			elevate_and_run refresh_rule_sets "--geosite=$value"
-		else
-			refresh_rule_sets "--geosite=$value"
-		fi
-	fi
 fi
 
-"${editor[@]}" "$operation" "${args[@]}" "$stage/candidate"
-[[ "$stage/proxies.conf" -ef "$stage/candidate" ]] && exit 0
+result=$("${editor[@]}" "$operation" "${args[@]}" "$stage/candidate")
+if [[ "$stage/proxies.conf" -ef "$stage/candidate" ]]; then
+	printf '%s\n' "$result"
+	exit 0
+fi
+if [[ "$operation" == add-geosite ]]; then
+	if [[ $EUID -ne 0 && ! -w "$RULE_SET_DIR" ]]; then
+		elevate_and_run refresh_rule_sets "$stage/candidate"
+	else
+		refresh_rule_sets "$stage/candidate"
+	fi
+fi
 cp "$stage/candidate" "$stage/edited"
 cmp -s "$stage/proxies.conf" "$PROXIES_CONF" || {
 	echo 'Error: routing changed during the edit.' >&2
@@ -60,4 +63,5 @@ cmp -s "$stage/edited" "$PROXIES_CONF" || {
 }
 trap - EXIT INT TERM
 rm -rf "$stage"
+printf '%s\n' "$result"
 git_commit_and_push "chore(routing): $operation"

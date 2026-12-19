@@ -224,7 +224,7 @@ source shared/edit_route.sh add-domain new.example direct
             routing.write_text(original)
             script = (
                 'source "$1"; restart_proxy() { touch restarted; }; '
-                'source "$2" add-geosite "GEOSITE:Booking" direct'
+                'source "$2" add-geosite "GEOSITE:Booking" "$3"'
             )
             env.update(
                 PATH=env["PATH"] + os.pathsep + os.defpath,
@@ -236,7 +236,7 @@ source shared/edit_route.sh add-domain new.example direct
             with ZipFile(geodata / "sing-box.zip", "w") as archive:
                 archive.writestr("rule-set-geosite/geosite-booking.srs", b"booking")
 
-            def add() -> subprocess.CompletedProcess:
+            def add(tag: str = "direct") -> subprocess.CompletedProcess:
                 return subprocess.run(
                     [
                         "/bin/bash",
@@ -245,6 +245,7 @@ source shared/edit_route.sh add-domain new.example direct
                         "check",
                         str(REPO / "shared/common.sh"),
                         str(REPO / "shared/edit_route.sh"),
+                        tag,
                     ],
                     cwd=root,
                     env=env,
@@ -261,10 +262,16 @@ source shared/edit_route.sh add-domain new.example direct
             assert not (root / "restarted").exists()
             with ZipFile(geodata / "sing-box.zip", "a") as archive:
                 archive.writestr("rule-set-geosite/geosite-existing.srs", b"existing")
+            assert add("unknown").returncode != 0
+            assert not list(rules.iterdir())
             valid = add()
             assert valid.returncode == 0, valid.stderr
             assert routing.read_text() == "[direct.geosites]\nbooking\nexisting\n"
-            assert (root / "restarted").exists()
+            assert (rules / "geosite-booking.srs").read_bytes() == b"booking"
+            (root / "restarted").unlink()
+            (geodata / "sing-box.zip").unlink()
+            assert add().returncode == 0
+            assert not (root / "restarted").exists()
 
     def test_rule_set_extraction_preserves_working_files_on_missing_category(
         self,
@@ -715,26 +722,24 @@ try {
                 tempfile.TemporaryDirectory() as temporary,
             ):
                 root = Path(temporary)
-                config = root / "config.json"
+                (root / "shared").symlink_to(REPO / "shared")
+                platform = "macos" if sys.platform == "darwin" else "linux"
+                runtime = root / platform / "runtime"
+                validator = runtime / "bin/sing-box"
+                validator.parent.mkdir(parents=True)
+                config = runtime / "config.json"
                 config.write_text("working config")
-                generator = root / "generate.sh"
+                generator = runtime.parent / "generate_config.sh"
                 generator.write_text(f"printf 'new config'\nexit {generator_exit}\n")
-                validator = root / "sing-box"
                 validator.write_text(f"#!/bin/sh\nexit {validator_exit}\n")
                 validator.chmod(0o700)
                 result = subprocess.run(
                     [
-                        "bash",
+                        "/bin/bash",
                         "-c",
-                        f'source "{REPO}/shared/common.sh"; '
-                        'RUNTIME_DIR="$1"; GENERATE_CONFIG="$2"; '
-                        'SINGBOX_CONFIG="$3"; SINGBOX_BIN="$4"; '
-                        "generate_singbox_config",
-                        "check",
-                        str(root),
-                        str(generator),
-                        str(config),
-                        str(validator),
+                        "source shared/runtime.sh; "
+                        "restart_service() { touch restarted; }; "
+                        "activate_proxy",
                     ],
                     cwd=root,
                     check=False,
@@ -745,7 +750,10 @@ try {
                 assert config.read_text() == (
                     "working config" if result.returncode else "new config"
                 )
-                assert not list(root.glob("config.json.*"))
+                assert (root / "restarted").exists() == (result.returncode == 0)
+                if not result.returncode:
+                    assert config.stat().st_mode & 0o077 == 0
+                assert not list(runtime.glob(".restart.*"))
 
     def test_failed_activation_restores_config_before_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

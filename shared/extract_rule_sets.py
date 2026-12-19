@@ -12,7 +12,7 @@ import zlib
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
-from proxies_conf import all_rule_sets, load, local_rule_set, normalize_geosite
+from proxies_conf import all_rule_sets, load, local_rule_set
 
 ZIP_ERRORS = (BadZipFile, EOFError, RuntimeError, zlib.error)
 
@@ -43,15 +43,10 @@ class RuleSets:
         destination: Path,
         config: Path,
         binary: Path | None,
-        geosite: str | None = None,
         *,
         recheck: bool = False,
     ) -> None:
         self.tags = all_rule_sets(load(config))
-        if geosite is not None:
-            tag = f"geosite-{normalize_geosite(geosite)}"
-            if tag not in self.tags:
-                self.tags.append(tag)
         destination.mkdir(parents=True, exist_ok=True)
         self.destination = destination
         self.binary = binary if binary and binary.is_file() else None
@@ -100,11 +95,10 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     parser.add_argument("config", type=Path)
     parser.add_argument("--check-archive", action="store_true")
-    parser.add_argument("--geosite", help="also extract this geosite before adding it")
     parser.add_argument("--binary", type=Path)
     args = parser.parse_args()
     try:
-        rules = RuleSets(args.destination, args.config, args.binary, args.geosite)
+        rules = RuleSets(args.destination, args.config, args.binary)
         asyncio.run(rules.extract(args.archive, check_archive=args.check_archive))
     except (*ZIP_ERRORS, OSError, ValueError) as exc:
         sys.exit(f"Rule-set extraction failed: {exc}")

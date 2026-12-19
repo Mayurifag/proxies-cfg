@@ -9,7 +9,6 @@ SINGBOX_CONFIG="$RUNTIME_DIR/config.json"
 SINGBOX_LOG="$RUNTIME_DIR/singbox.log"
 RULE_SET_DIR="$RUNTIME_DIR/rule-sets"
 GEODATA_DIR="$RUNTIME_DIR/geodata"
-GENERATE_CONFIG="$OS_TAG/generate_config.sh"
 export RULE_SET_DIR GEODATA_DIR SINGBOX_LOG
 
 print_proxy_config_status() {
@@ -91,7 +90,13 @@ activate_proxy() (
 			files+=("$SINGBOX_BIN" "${SINGBOX_BIN%/*}/.version")
 		fi
 	fi
-	SINGBOX_BIN="$binary" SINGBOX_CONFIG="$stage/config.json" generate_singbox_config
+	candidate="$stage/config.json"
+	bash "$OS_TAG/generate_config.sh" >"$candidate"
+	chmod 600 "$candidate"
+	"$binary" check -c "$candidate"
+	if [[ -n "${SUDO_UID:-}" ]]; then
+		chown "$SUDO_UID:${SUDO_GID:?}" "$candidate"
+	fi
 	for file in "${files[@]}"; do
 		[[ ! -f "$file" ]] || ln "$file" "$stage/old-${file##*/}"
 	done

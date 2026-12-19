@@ -71,23 +71,9 @@ elevate_and_run() {
 	run_as_root "REPO_ROOT=$PWD" "OS_COMMON=${OS_COMMON:?}" "FUNC=$fn" bash -c 'cd "$REPO_ROOT" && source "$OS_COMMON" && "$FUNC" "$@"' bash "$@"
 }
 
-generate_singbox_config() (
-	mkdir -p "$RUNTIME_DIR" || exit "$?"
-	temporary=$(mktemp "$SINGBOX_CONFIG.XXXXXX") || exit "$?"
-	trap 'rm -f "$temporary"' EXIT
-	trap 'exit 130' INT
-	trap 'exit 143' TERM
-	bash "$GENERATE_CONFIG" >"$temporary" || exit "$?"
-	"$SINGBOX_BIN" check -c "$temporary" || exit "$?"
-	if [[ -n "${SUDO_UID:-}" ]]; then
-		chown "$SUDO_UID:${SUDO_GID:?}" "$temporary" || exit "$?"
-	fi
-	mv -f "$temporary" "$SINGBOX_CONFIG"
-)
-
 refresh_rule_sets() {
 	: "${GEODATA_DIR:?}" "${RULE_SET_DIR:?}"
-	uv run --quiet python shared/extract_rule_sets.py "$GEODATA_DIR/sing-box.zip" "$RULE_SET_DIR" "$PROXIES_CONF" --binary "$SINGBOX_BIN" "$@"
+	uv run --quiet python shared/extract_rule_sets.py "$GEODATA_DIR/sing-box.zip" "$RULE_SET_DIR" "$1" --binary "$SINGBOX_BIN"
 }
 
 git_pull_if_clean() {

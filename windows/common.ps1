@@ -85,22 +85,6 @@ function Install-ProxyRuntime {
     Invoke-Python $arguments
 }
 
-function Build-SingboxConfig {
-    param([string]$Binary = $SingboxExe, [string]$Destination = $SingboxConfig)
-    if (-not (Test-Path $RuntimeDir)) { New-Item -ItemType Directory -Path $RuntimeDir | Out-Null }
-    $json = (& "$PSScriptRoot\generate_config.ps1") -join "`n"
-    if ($LASTEXITCODE -ne 0) { throw 'Config generation failed.' }
-    $temporary = "$SingboxConfig.$([guid]::NewGuid().ToString('N')).tmp"
-    try {
-        [System.IO.File]::WriteAllText($temporary, $json, [System.Text.UTF8Encoding]::new($false))
-        & $Binary check -c $temporary
-        if ($LASTEXITCODE -ne 0) { throw 'Generated sing-box config is invalid.' }
-        [System.IO.File]::Move($temporary, $Destination, $true)
-    } finally {
-        if (Test-Path $temporary) { Remove-Item $temporary -Force }
-    }
-}
-
 function Stop-ProxyTask {
     $task = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction Stop
     if ($task.State -ne 'Running') { return }
@@ -143,7 +127,12 @@ function Restart-Proxy {
         if (Test-Path -LiteralPath $binary) {
             $files += $SingboxExe, (Join-Path $SingboxDir '.version')
         } else { $binary = $SingboxExe }
-        Build-SingboxConfig -Binary $binary -Destination (Join-Path $stage 'config.json') | Out-Host
+        $candidate = Join-Path $stage 'config.json'
+        $json = (& "$PSScriptRoot\generate_config.ps1") -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw 'Config generation failed.' }
+        [IO.File]::WriteAllText($candidate, $json)
+        & $binary check -c $candidate | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Generated sing-box config is invalid.' }
         $replaced = @()
         $createdTasks = @()
         $previous = Get-ScheduledTask -TaskName $TaskNameSingbox -ErrorAction SilentlyContinue
@@ -210,9 +199,6 @@ function Edit-Route {
             $Proxy = Invoke-Python @($editor, 'select-tag', $ProxiesConf, $Proxy)
         }
         $edit += $Proxy
-        if ($geosite) {
-            Invoke-Python @((Join-Path $RepoRoot 'shared/extract_rule_sets.py'), (Join-Path $GeodataDir 'sing-box.zip'), $RuleSetDir, $ProxiesConf, '--binary', $SingboxExe, "--geosite=$Value")
-        }
     }
     $stage = Join-Path $RepoRoot ".route.$([guid]::NewGuid().ToString('N'))"
     $backup = Join-Path $stage 'proxies.conf'
@@ -224,9 +210,12 @@ function Edit-Route {
         if ($original -ne (Get-FileHash -LiteralPath $candidate).Hash) {
             throw 'Routing changed during the edit.'
         }
-        Invoke-Python ($edit + @($Value, $candidate))
+        $result = Invoke-Python ($edit + @($Value, $candidate))
         $edited = (Get-FileHash -LiteralPath $candidate).Hash
-        if ($edited -eq $original) { return }
+        if ($edited -eq $original) { return $result }
+        if ($geosite) {
+            Invoke-Python @('shared/extract_rule_sets.py', (Join-Path $GeodataDir 'sing-box.zip'), $RuleSetDir, $candidate, '--binary', $SingboxExe)
+        }
         if ($original -ne (Get-FileHash -LiteralPath $ProxiesConf).Hash) {
             throw 'Routing changed during the edit.'
         }
@@ -251,6 +240,7 @@ function Edit-Route {
         if ($keepBackup) { Write-Warning "Routing backup retained at $backup" }
         else { Remove-Item -LiteralPath $stage -Recurse -Force }
     }
+    Write-Output $result
     Invoke-GitCommitAndPush "chore(routing): $Operation"
 }
 
