@@ -192,12 +192,7 @@ function Edit-Route {
     }
     $editor = Join-Path $RepoRoot 'shared/proxies_conf.py'
     $edit = @($editor, $Operation)
-    if ($Operation -ne 'remove-domain') {
-        if ([string]::IsNullOrWhiteSpace($Proxy)) {
-            $Proxy = Invoke-Python @($editor, 'select-tag', $ProxiesConf)
-        } elseif ($Proxy -match '^[0-9]+$') {
-            $Proxy = Invoke-Python @($editor, 'select-tag', $ProxiesConf, $Proxy)
-        }
+    if ($Operation -ne 'remove-domain' -and -not [string]::IsNullOrWhiteSpace($Proxy)) {
         $edit += $Proxy
     }
     $stage = Join-Path $RepoRoot ".route.$([guid]::NewGuid().ToString('N'))"

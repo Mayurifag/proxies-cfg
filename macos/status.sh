@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+if [[ $0 == */* ]]; then
+	cd "${0%/*}/.."
+else
+	cd ..
+fi
 
 if [[ ${1:-} == --json ]]; then
 	export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"

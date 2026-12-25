@@ -20,12 +20,15 @@ CLI:
     python3 proxies_conf.py tags <path>
         Print routing tags, one per line.
 
-    python3 proxies_conf.py add-domain <tag> <domain> <path>
-        Add domain to [tag.domains]. Tag must already exist in the file.
+    For either add command, use an existing tag or its number in the `tags`
+    list (starting at 1). Omit the tag to choose from a menu.
+
+    python3 proxies_conf.py add-domain [tag] <domain> <path>
+        Add domain to [tag.domains].
         Creates the section if missing. No-op if already present.
 
-    python3 proxies_conf.py add-geosite <tag> <geosite> <path>
-        Add geosite to [tag.geosites]. Tag must already exist in the file.
+    python3 proxies_conf.py add-geosite [tag] <geosite> <path>
+        Add geosite to [tag.geosites].
         Creates the section if missing. No-op if already present.
 
     python3 proxies_conf.py remove-domain <domain> <path>
@@ -155,8 +158,8 @@ def local_rule_set(path: Path) -> dict[str, str]:
     }
 
 
-def select_tag(path: str, choice: str) -> str:
-    tags = list(load(path))
+def select_tag(data: Proxies, choice: str) -> str:
+    tags = list(data)
     if not tags:
         sys.exit("No proxy tags found")
     if choice in tags:
@@ -179,6 +182,8 @@ def select_tag(path: str, choice: str) -> str:
 
 def _add_value(path: str, tag: str, kind: str, value: str) -> int:
     data = load(path)
+    if not tag or (tag.isascii() and tag.isdecimal()):
+        tag = select_tag(data, tag)
     if tag not in data:
         print(f"error: tag {tag!r} not in {path}", file=sys.stderr)
         return 1
@@ -220,14 +225,14 @@ def _remove_domain(path: str, domain: str) -> int:
 def main(argv: list[str]) -> int:
     match argv:
         case [_, "select-tag", path, *choice] if len(choice) <= 1:
-            print(select_tag(path, choice[0] if choice else ""))
+            print(select_tag(load(path), choice[0] if choice else ""))
         case [_, "tags", path]:
             for tag in load(path):
                 print(tag)
-        case [_, "add-domain", tag, domain, path]:
-            return add_domain(path, tag, domain)
-        case [_, "add-geosite", tag, geosite, path]:
-            return add_geosite(path, tag, geosite)
+        case [_, "add-domain", *choice, domain, path] if len(choice) <= 1:
+            return add_domain(path, choice[0] if choice else "", domain)
+        case [_, "add-geosite", *choice, geosite, path] if len(choice) <= 1:
+            return add_geosite(path, choice[0] if choice else "", geosite)
         case [_, "remove-domain", domain, path]:
             return _remove_domain(path, domain)
         case _:

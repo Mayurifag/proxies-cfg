@@ -28,17 +28,13 @@ else
 	[[ -n "$value" ]] || read -rp 'Enter domain (e.g. example.com): ' value
 fi
 
-editor=(uv run --quiet python shared/proxies_conf.py)
 args=("$value")
 if [[ "$operation" != remove-domain ]]; then
 	proxy=${2:-${PROXIES_CFG_PROXY:-}}
-	if [[ -z "$proxy" || "$proxy" =~ ^[0-9]+$ ]]; then
-		proxy=$("${editor[@]}" select-tag "$stage/candidate" "$proxy")
-	fi
-	args=("$proxy" "$value")
+	[[ -z "$proxy" ]] || args=("$proxy" "$value")
 fi
 
-result=$("${editor[@]}" "$operation" "${args[@]}" "$stage/candidate")
+result=$(uv run --quiet python shared/proxies_conf.py "$operation" "${args[@]}" "$stage/candidate")
 if [[ "$stage/proxies.conf" -ef "$stage/candidate" ]]; then
 	printf '%s\n' "$result"
 	exit 0
